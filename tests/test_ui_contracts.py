@@ -107,6 +107,46 @@ def test_contract_dual_representation_keys():
     assert "dividend_yield" in ai["valuation_assessment"]
     assert "verdict" in ai["valuation_assessment"]
 
+
+def test_normalize_contract_payload_does_not_mutate_caller_dicts():
+    """Verify normalize_contract_payload never mutates caller dictionaries or nested chain/events items in place."""
+    import copy
+
+    omon_input = {
+        "symbol": "AAPL",
+        "expiry": "2026-12-18",
+        "max_pain_strike": 225.0,
+        "chain": [
+            {"strike": 225.0, "iv": 24.5, "call_vol": 1200, "put_vol": 900, "is_atm": True}
+        ],
+    }
+    omon_snapshot = copy.deepcopy(omon_input)
+    omon_norm = normalize_contract_payload("OMON", omon_input, "AAPL")
+    assert omon_input == omon_snapshot
+    assert "expiration" not in omon_input
+    assert "call_iv" not in omon_input["chain"][0]
+    assert "call_volume" not in omon_input["chain"][0]
+    assert omon_norm["expiration"] == "2026-12-18"
+    assert omon_norm["chain"][0]["call_volume"] == 1200
+
+    eco_input = {
+        "events": [
+            {"time": "08:30 EST", "country": "US", "indicator": "CPI", "impact": "HIGH"}
+        ]
+    }
+    eco_snapshot = copy.deepcopy(eco_input)
+    eco_norm = normalize_contract_payload("ECO", eco_input)
+    assert eco_input == eco_snapshot
+    assert "event" not in eco_input["events"][0]
+    assert "importance" not in eco_input["events"][0]
+    assert eco_norm["events"][0]["event"] == "CPI"
+    assert eco_norm["events"][0]["importance"] == "HIGH"
+
+    eco_list_input = [{"time": "10:00 EST", "country": "US", "indicator": "ISM", "impact": "MED"}]
+    eco_list_snapshot = copy.deepcopy(eco_list_input)
+    _ = normalize_contract_payload("ECO", eco_list_input)
+    assert eco_list_input == eco_list_snapshot
+
 @pytest.mark.asyncio
 async def test_command_msi_ee_and_des():
     """Verify that MSI EE and DES return complete valid contracts with real live data."""
@@ -304,9 +344,9 @@ global.localStorage = {{
   getItem(k) {{ return storage[k] || null; }},
 }};
 
+eval(fs.readFileSync({json.dumps(os.path.join(pd3_root, "app/static/js/chart.js"))}, 'utf8'));
 eval(fs.readFileSync({json.dumps(os.path.join(pd3_root, "app/static/js/orderbook.js"))}, 'utf8'));
 eval(fs.readFileSync({json.dumps(os.path.join(pd3_root, "app/static/js/terminal.js"))}, 'utf8'));
-
 const proto = window.TerminalController ? window.TerminalController.prototype : TerminalController.prototype;
 const ctx = Object.create(proto);
 ctx.currentTicker = 'AAPL';
@@ -360,6 +400,85 @@ const obHtml = getEl('obTest').innerHTML;
 if (!obHtml.includes('1.1124') || !obHtml.includes('SPREAD: 0.0002')) {{
   throw new Error('OrderBookUI failed 4-decimal FX formatting: ' + obHtml);
 }}
+
+// 6. Verify safeHttpUrl rejects javascript: and data: URIs in AI and LANG modals
+if (ctx.safeHttpUrl('javascript:alert(1)') !== null) throw new Error('safeHttpUrl allowed javascript: URI');
+if (ctx.safeHttpUrl('data:text/html,<script>alert(1)</script>') !== null) throw new Error('safeHttpUrl allowed data: URI');
+ctx.showAiModal({{
+  symbol: 'NVDA',
+  rating: 'BUY',
+  target_price: 165.0,
+  upside_pct: 25.0,
+  langfuse_url: 'javascript:alert(1)',
+  competitive_moat: ['Scale: Global GPU leadership'],
+  growth_catalysts: ['Blackwell: Next-gen ramp'],
+  downside_risks: ['Export: Regulatory controls'],
+  valuation_assessment: {{ fwd_pe: '30x', verdict: 'Attractive' }}
+}});
+const aiXssHtml = getEl('modalBody').innerHTML;
+if (aiXssHtml.includes('javascript:') || aiXssHtml.includes('data:text/html')) {{
+  throw new Error('AI modal rendered unsafe href: ' + aiXssHtml);
+}}
+ctx.showLangfuseModal({{
+  enabled: true,
+  host: 'http://langfuse-web:3000',
+  external_url: 'javascript:alert(1)',
+  total_traces: 2,
+  recent_traces: [
+    {{ timestamp: '2026-11-10', symbol: 'AAPL', company_name: 'Apple', rating: 'BUY', target_price: 240, upside_pct: 10, url: 'data:text/html,<script>alert(1)</script>' }}
+  ]
+}});
+const langXssHtml = getEl('modalBody').innerHTML;
+if (langXssHtml.includes('javascript:') || langXssHtml.includes('data:text/html')) {{
+  throw new Error('LANG modal rendered unsafe href: ' + langXssHtml);
+}}
+
+// 7. Verify showInsdModal renders shares_owned: null as Unknown (not 0) and Option Exercise (M) / Tax Withholding (F) / NEUTRAL
+ctx.showInsdModal({{
+  symbol: 'AAPL',
+  period: 'Yahoo Finance (SEC Form 4)',
+  sentiment: 'NEUTRAL',
+  net_shares_flow: 0,
+  transactions: [
+    {{ date: '2026-09-10', name: 'Jane Doe', title: 'CEO', type: 'Option Exercise (M)', is_open_market: false, shares: 25000, price: 50.0, value: 1250000, shares_owned: null }},
+    {{ date: '2026-09-10', name: 'Jane Doe', title: 'CEO', type: 'Tax Withholding (F)', is_open_market: false, shares: 10000, price: 150.0, value: 1500000, shares_owned: 140000 }}
+  ]
+}});
+const insdHtml = getEl('modalBody').innerHTML;
+if (!insdHtml.includes('Unknown')) throw new Error('INSD modal did not render Unknown for null shares_owned');
+if (insdHtml.includes('<td class="text-right neu">0</td>')) throw new Error('INSD modal rendered 0 for null shares_owned');
+if (!insdHtml.includes('Option Exercise (M)') || !insdHtml.includes('Tax Withholding (F)') || !insdHtml.includes('NEUTRAL')) {{
+  throw new Error('INSD modal missing Option Exercise (M), Tax Withholding (F), or NEUTRAL');
+}}
+
+// 8. Verify showHdsModal renders change_shares: null as Not Reported (not +0)
+ctx.showHdsModal({{
+  symbol: 'AAPL',
+  source: 'Yahoo Finance (SEC Form 13F)',
+  top_holders_count: 1,
+  top_holders_ownership_pct: 8.5,
+  holders: [
+    {{ rank: 1, name: 'The Vanguard Group, Inc.', shares: 1300000000, value_b: 290.0, pct_float: 8.5, change_shares: null, date: '2026-06-30' }}
+  ]
+}});
+const hdsHtml = getEl('modalBody').innerHTML;
+if (!hdsHtml.includes('Not Reported')) throw new Error('HDS modal did not render Not Reported for null change_shares');
+if (hdsHtml.includes('+0')) throw new Error('HDS modal rendered +0 for null change_shares');
+
+// 9. Verify PriceChart.updateHud renders -- instead of NaN when OHLC values are null/undefined
+const chartDummy = Object.create((window.PriceChart || PriceChart).prototype);
+chartDummy.symbol = 'AAPL';
+chartDummy.interval = '1M';
+chartDummy.timeZoneMode = 'EST';
+chartDummy.candles = [];
+chartDummy.hudElement = {{ innerHTML: '' }};
+chartDummy.updateHud({{ time: 1700000000, open: undefined, high: undefined, low: undefined, close: undefined, volume: undefined }});
+const hudHtml = chartDummy.hudElement.innerHTML;
+if (hudHtml.includes('NaN')) throw new Error('PriceChart.updateHud rendered NaN: ' + hudHtml);
+if (!hudHtml.includes('O: <span class="hud-val">--</span>') || !hudHtml.includes('C: <span class="hud-val">--</span>')) {{
+  throw new Error('PriceChart.updateHud did not render -- for missing OHLC: ' + hudHtml);
+}}
+
 console.log('E2E_DOM_OK');
 """
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)

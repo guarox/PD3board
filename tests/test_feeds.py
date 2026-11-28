@@ -295,4 +295,332 @@ async def test_wei_matrix_async():
     assert "SPX" in symbols
 
 
+@pytest.mark.asyncio
+async def test_insider_holdings_issue_1_form4_classification_and_sentiment(monkeypatch):
+    from app.feeds.insider_holdings import InsiderHoldingsFeed
+    from app.feeds.market_data_client import market_data_client
+
+    # 1. Verify all Form 4 transaction codes and phrase classifications
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "P") == ("Purchase (P)", True)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "S") == ("Sale (S)", True)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "A") == ("Award/Grant (A)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "M") == ("Option Exercise (M)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "F") == ("Tax Withholding (F)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "G") == ("Gift (G)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "D") == ("Issuer Disposition (D)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "") == ("Unknown", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Unrecognized filing text", "Z") == ("Unknown", False)
+
+    # Verify non-open-market text overrides generic sale/purchase keywords
+    assert InsiderHoldingsFeed._classify_form4_transaction("Sale to cover tax withholding obligation") == ("Tax Withholding (F)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Stock option exercise at $50.00") == ("Option Exercise (M)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Restricted stock award grant") == ("Award/Grant (A)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Charitable gift of common stock") == ("Gift (G)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Disposition to issuer") == ("Issuer Disposition (D)", False)
+
+    # 2. Verify live Form 4 with only M, F, A yields net_shares_flow == 0, NEUTRAL, and missing sharesOwned is None
+    mock_non_open_summary = {
+        "insiderTransactions": {
+            "transactions": [
+                {
+                    "startDate": {"fmt": "2026-09-10"},
+                    "filerName": "Jane Doe",
+                    "filerRelation": "Chief Executive Officer",
+                    "transactionText": "Stock option exercise",
+                    "transactionCode": "M",
+                    "shares": {"raw": 25000},
+                    "value": {"raw": 1250000.0},
+                    # sharesOwned intentionally omitted
+                },
+                {
+                    "startDate": {"fmt": "2026-09-10"},
+                    "filerName": "Jane Doe",
+                    "filerRelation": "Chief Executive Officer",
+                    "transactionText": "Shares withheld for tax liability",
+                    "transactionCode": "F",
+                    "shares": {"raw": 10000},
+                    "value": {"raw": 1500000.0},
+                    "sharesOwned": {"raw": 140000},
+                },
+                {
+                    "startDate": {"fmt": "2026-09-01"},
+                    "filerName": "John Smith",
+                    "filerRelation": "Chief Financial Officer",
+                    "transactionText": "Restricted stock grant",
+                    "transactionCode": "A",
+                    "shares": {"raw": 8000},
+                    "value": {"raw": 0.0},
+                },
+            ]
+        }
+    }
+
+    async def fake_summary_non_open(symbol, modules):
+        return mock_non_open_summary
+
+    monkeypatch.setattr(market_data_client, "get_quote_summary", fake_summary_non_open)
+    res_neutral = await InsiderHoldingsFeed.get_insider_transactions_async("AAPL")
+    assert res_neutral["period"] == "Yahoo Finance (SEC Form 4)"
+    assert res_neutral["is_fallback"] is False
+    assert res_neutral["net_shares_flow"] == 0
+    assert res_neutral["sentiment"] == "NEUTRAL"
+    assert res_neutral["transactions"][0]["type"] == "Option Exercise (M)"
+    assert res_neutral["transactions"][0]["is_open_market"] is False
+    assert res_neutral["transactions"][0]["shares_owned"] is None
+    assert res_neutral["transactions"][1]["type"] == "Tax Withholding (F)"
+    assert res_neutral["transactions"][1]["shares_owned"] == 140000
+    assert res_neutral["transactions"][2]["type"] == "Award/Grant (A)"
+    assert res_neutral["transactions"][2]["shares_owned"] is None
+
+    # 3. Verify NET BUYING and NET SELLING count only P and S
+    mock_buying_summary = {
+        "insiderTransactions": {
+            "transactions": [
+                {
+                    "startDate": {"fmt": "2026-09-12"},
+                    "filerName": "Director A",
+                    "filerRelation": "Director",
+                    "transactionCode": "P",
+                    "shares": {"raw": 10000},
+                    "value": {"raw": 1500000.0},
+                },
+                {
+                    "startDate": {"fmt": "2026-09-11"},
+                    "filerName": "Officer B",
+                    "filerRelation": "EVP",
+                    "transactionCode": "S",
+                    "shares": {"raw": 3000},
+                    "value": {"raw": 450000.0},
+                },
+                {
+                    "startDate": {"fmt": "2026-09-10"},
+                    "filerName": "Officer C",
+                    "filerRelation": "SVP",
+                    "transactionCode": "M",
+                    "shares": {"raw": 50000},
+                    "value": {"raw": 2000000.0},
+                },
+            ]
+        }
+    }
+
+    async def fake_summary_buying(symbol, modules):
+        return mock_buying_summary
+
+    monkeypatch.setattr(market_data_client, "get_quote_summary", fake_summary_buying)
+    res_buying = await InsiderHoldingsFeed.get_insider_transactions_async("AAPL")
+    assert res_buying["net_shares_flow"] == 7000
+    assert res_buying["sentiment"] == "NET BUYING"
+
+    # 4. Verify fallback labels when upstream returns empty
+    async def fake_summary_empty(symbol, modules):
+        return {}
+
+    monkeypatch.setattr(market_data_client, "get_quote_summary", fake_summary_empty)
+    res_fallback = await InsiderHoldingsFeed.get_insider_transactions_async("AAPL")
+    assert res_fallback["period"] == "Sample Fallback Data (Form 4)"
+    assert res_fallback["is_fallback"] is True
+    assert res_fallback["sentiment"] == "NET SELLING"
+
+
+@pytest.mark.asyncio
+async def test_institutional_holders_issue_1_missing_change_and_labels(monkeypatch):
+    from app.feeds.insider_holdings import InsiderHoldingsFeed
+    from app.feeds.market_data_client import market_data_client
+
+    mock_hds_summary = {
+        "institutionOwnership": {
+            "ownershipList": [
+                {
+                    "organization": "The Vanguard Group, Inc.",
+                    "position": {"raw": 1300000000},
+                    "value": {"raw": 290000000000},
+                    "pctHeld": {"raw": 0.085},
+                    "reportDate": {"fmt": "2026-06-30"},
+                    # positionChange omitted -> must be None, never 100000
+                },
+                {
+                    "organization": "BlackRock, Inc.",
+                    "position": {"raw": 1050000000},
+                    "value": {"raw": 235000000000},
+                    "pctHeld": {"raw": 0.068},
+                    "positionChange": {"raw": -2500000},
+                    "reportDate": {"fmt": "2026-06-30"},
+                },
+            ]
+        }
+    }
+
+    async def fake_hds_live(symbol, modules):
+        return mock_hds_summary
+
+    monkeypatch.setattr(market_data_client, "get_quote_summary", fake_hds_live)
+    hds_live = await InsiderHoldingsFeed.get_institutional_holders_async("AAPL")
+    assert hds_live["source"] == "Yahoo Finance (SEC Form 13F)"
+    assert hds_live["is_fallback"] is False
+    assert hds_live["holders"][0]["change_shares"] is None
+    assert hds_live["holders"][1]["change_shares"] == -2500000
+
+    async def fake_hds_empty(symbol, modules):
+        return {}
+
+    monkeypatch.setattr(market_data_client, "get_quote_summary", fake_hds_empty)
+    hds_fallback = await InsiderHoldingsFeed.get_institutional_holders_async("AAPL")
+    assert hds_fallback["source"] == "Sample Fallback Data (Form 13F)"
+    assert hds_fallback["is_fallback"] is True
+
+
+@pytest.mark.asyncio
+async def test_options_feed_skips_nonpositive_strikes_and_independent_put_greeks(monkeypatch):
+    import time
+    from app.feeds.options import OptionsFeed
+    from app.feeds.market_data_client import market_data_client
+
+    exp_ts = int(time.time() + 30 * 86400)
+    mock_options = {
+        "options": [
+            {
+                "expirationDate": exp_ts,
+                "calls": [
+                    {"strike": 0, "impliedVolatility": 0.30, "bid": 100.0, "ask": 101.0, "openInterest": 50, "volume": 10},
+                    {"strike": -10, "impliedVolatility": 0.30, "bid": 100.0, "ask": 101.0, "openInterest": 50, "volume": 10},
+                    {"strike": 100.0, "impliedVolatility": 0.20, "bid": 4.5, "ask": 4.7, "openInterest": 500, "volume": 120},
+                ],
+                "puts": [
+                    {"strike": 0, "impliedVolatility": 0.60, "bid": 0.1, "ask": 0.2, "openInterest": 50, "volume": 10},
+                    {"strike": 100.0, "impliedVolatility": 0.75, "bid": 8.2, "ask": 8.5, "openInterest": 600, "volume": 150},
+                ],
+            }
+        ]
+    }
+
+    async def fake_get_options(symbol):
+        return mock_options
+
+    monkeypatch.setattr(market_data_client, "get_options_chain", fake_get_options)
+    res = await OptionsFeed.get_options_chain_async("TEST", spot_price=100.0)
+    strikes = [r["strike"] for r in res["chain"]]
+    assert all(s > 0 for s in strikes)
+    assert strikes == [100.0]
+    row = res["chain"][0]
+    assert row["call_iv"] == 0.20
+    assert row["put_iv"] == 0.75
+    # Because put_iv (0.75) != call_iv (0.20), put Greeks must diverge from call-IV parity
+    assert row["call_gamma"] != row["put_gamma"]
+    assert row["put_delta"] != round(row["call_delta"] - 1.0, 3)
+    assert abs((row["call_delta"] - 1.0) - row["put_delta"]) > 0.005
+
+
+@pytest.mark.asyncio
+async def test_ai_research_missing_market_cap_safe_fcf_yield(monkeypatch):
+    from app.feeds.ai_research import AIResearchFeed
+    from app.feeds.market_data_client import market_data_client
+
+    async def fake_summary(symbol, modules):
+        return {
+            "financialData": {
+                "currentPrice": {"raw": 150.0},
+                "targetMeanPrice": {"raw": 180.0},
+                "freeCashflow": {"raw": 95000000000},
+            },
+            "defaultKeyStatistics": {},
+            "summaryProfile": {"sector": "Technology"},
+        }
+
+    async def fake_quotes(symbols):
+        # marketCap intentionally missing / None
+        return [{"symbol": symbols[0], "regularMarketPrice": 150.0, "marketCap": None}]
+
+    monkeypatch.setattr(market_data_client, "get_quote_summary", fake_summary)
+    monkeypatch.setattr(market_data_client, "get_quotes", fake_quotes)
+
+    memo = await AIResearchFeed.generate_research_memo_async("AAPL", spot_price=150.0)
+    fcf_str = memo["valuation_assessment"]["free_cash_flow_yield"]
+    fcf_val = float(fcf_str.rstrip("%"))
+    assert fcf_val < 100.0
+    assert fcf_val == 3.5
+
+
+@pytest.mark.asyncio
+async def test_eco_feed_accepts_fewer_than_five_live_events(monkeypatch):
+    from app.feeds.eco import EcoFeed
+    from app.feeds.market_data_client import market_data_client
+
+    two_live_events = [
+        {"time": "08:30 EST", "country": "US", "indicator": "Initial Jobless Claims", "period": "NOV", "actual": "215K", "consensus": "220K", "prior": "218K", "impact": "MED"},
+        {"time": "10:00 EST", "country": "US", "indicator": "Existing Home Sales", "period": "OCT", "actual": "3.96M", "consensus": "3.95M", "prior": "3.84M", "impact": "LOW"},
+    ]
+
+    async def fake_calendar():
+        return two_live_events
+
+    monkeypatch.setattr(market_data_client, "get_economic_calendar", fake_calendar)
+    feed = EcoFeed()
+    events = await feed.get_events_async()
+    assert len(events) == 2
+    assert events[0]["indicator"] == "Initial Jobless Claims"
+
+
+@pytest.mark.asyncio
+async def test_news_feed_unescapes_html_entities():
+    from app.feeds.news import NewsFeed
+
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <item>
+          <title>Fed&amp;apos;s Waller says &amp;#39;soft landing&amp;#39; &amp;lt;3% inflation on track</title>
+          <pubDate>Mon, 10 Nov 2026 14:30:00 GMT</pubDate>
+        </item>
+      </channel>
+    </rss>"""
+
+    class DummyResponse:
+        status = 200
+        async def text(self):
+            return rss_xml
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class DummySession:
+        def get(self, url, timeout=None):
+            return DummyResponse()
+
+    feed = NewsFeed()
+    items = await feed._fetch_single_feed(DummySession(), "CNBC", "http://test/rss")
+    assert len(items) == 1
+    headline = items[0]["headline"]
+    assert "&APOS;" not in headline
+    assert "&#39;" not in headline
+    assert "&LT;" not in headline
+    assert "FED'S WALLER SAYS 'SOFT LANDING' <3% INFLATION ON TRACK" == headline
+
+
+def test_tick_buffer_zero_counts_and_out_of_order_ticks():
+    from app.engine.tick_buffer import TickBuffer
+
+    tb = TickBuffer("BTCUSDT", max_ticks=100)
+    # Ticks in the same minute bucket [1700000040 .. 1700000099]
+    tb.add_tick(price=100.0, size=1.0, timestamp=1700000050.0)
+    tb.add_tick(price=110.0, size=1.0, timestamp=1700000080.0)  # latest timestamp in bucket
+    # Late out-of-order tick arriving with earlier timestamp in same minute bucket
+    tb.add_tick(price=95.0, size=0.5, timestamp=1700000045.0)
+
+    assert tb.get_recent_ticks(0) == []
+    assert tb.get_recent_ticks(-5) == []
+    assert tb.get_candles(0) == []
+    assert tb.get_candles(-1) == []
+
+    candles = tb.get_candles(limit=10)
+    assert len(candles) == 1
+    c = candles[0]
+    # Earliest timestamp (1700000045.0) sets open=95.0; latest timestamp (1700000080.0) keeps close=110.0
+    assert c["open"] == 95.0
+    assert c["close"] == 110.0
+    assert c["high"] == 110.0
+    assert c["low"] == 95.0
+    assert c["volume"] == 2.5
+
 

@@ -14,6 +14,24 @@ function escapeHtml(val) {
 }
 window.escapeHtml = escapeHtml;
 
+function safeHttpUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const loc = (typeof window !== 'undefined' && window.location) ? window.location : null;
+    const base = (loc && loc.origin && loc.origin !== 'null')
+      ? loc.origin
+      : (loc && loc.protocol && loc.host ? `${loc.protocol}//${loc.host}` : 'http://localhost:8000');
+    const parsed = new URL(trimmed, base);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch (e) {}
+  return null;
+}
+window.safeHttpUrl = safeHttpUrl;
+
 class SoundEngine {
   constructor() {
     this.enabled = false;
@@ -81,6 +99,10 @@ class SoundEngine {
 class TerminalController {
   constructor() {
     this.ws = null;
+    this.wsReconnectAttempts = 0;
+    this.wsReconnectTimer = null;
+    this._intervals = [];
+    this._tickFetchController = null;
     this.currentTicker = 'BTCUSDT';
     this.currentSector = 'CRNCY';
     this.currentFunction = 'GP';
@@ -103,7 +125,8 @@ class TerminalController {
     this.updateMarketStatus(this.marketSessions);
 
     // Periodic background sync to keep candlestick chart aligned with server state
-    setInterval(() => {
+    this._intervals.push(setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (this.priceChart && this.currentTicker && this.currentFunction === 'GP') {
         const activeInterval = this.priceChart.interval || '1M';
         fetch(`/api/ticks/${this.currentTicker}?interval=${activeInterval}`)
@@ -115,7 +138,7 @@ class TerminalController {
           })
           .catch(() => {});
       }
-    }, 20000);
+    }, 20000));
   }
 
   initUI() {
@@ -349,7 +372,7 @@ class TerminalController {
       }
     };
     updateTime();
-    setInterval(updateTime, 1000);
+    this._intervals.push(setInterval(updateTime, 1000));
 
     const fetchMarketStatus = async () => {
       try {
@@ -361,10 +384,14 @@ class TerminalController {
       } catch (e) {}
     };
     fetchMarketStatus();
-    setInterval(fetchMarketStatus, 30000);
+    this._intervals.push(setInterval(fetchMarketStatus, 30000));
   }
 
   initWebSocket() {
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws/stream`;
     const latencyEl = document.getElementById('wsLatency');
@@ -372,7 +399,8 @@ class TerminalController {
     this.ws = new WebSocket(wsUrl);
 
     this.ws.onopen = () => {
-      if (latencyEl) latencyEl.innerText = 'WS: 12ms';
+      this.wsReconnectAttempts = 0;
+      if (latencyEl) latencyEl.innerText = 'WS: LIVE';
       this.loadHistoricalData(this.currentTicker);
       this.loadOrderBook(this.currentTicker);
     };
@@ -386,10 +414,47 @@ class TerminalController {
       }
     };
 
+    this.ws.onerror = (err) => {
+      console.error('WebSocket error:', err);
+      try {
+        if (this.ws) this.ws.close();
+      } catch (e) {}
+    };
+
     this.ws.onclose = () => {
       if (latencyEl) latencyEl.innerText = 'WS: DISCONNECTED';
-      setTimeout(() => this.initWebSocket(), 3000);
+      clearTimeout(this.wsReconnectTimer);
+      const delay = Math.min(30000, 1000 * Math.pow(2, this.wsReconnectAttempts)) + Math.floor(Math.random() * 500);
+      this.wsReconnectAttempts++;
+      this.wsReconnectTimer = setTimeout(() => {
+        this.wsReconnectTimer = null;
+        this.initWebSocket();
+      }, delay);
     };
+  }
+
+  destroy() {
+    if (Array.isArray(this._intervals)) {
+      this._intervals.forEach(id => clearInterval(id));
+      this._intervals = [];
+    }
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    if (this._tickFetchController) {
+      try {
+        this._tickFetchController.abort();
+      } catch (e) {}
+      this._tickFetchController = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch (e) {}
+      this.ws = null;
+    }
   }
 
   isTickerMatch(s1, s2) {
@@ -533,9 +598,17 @@ class TerminalController {
   }
 
   async loadHistoricalData(ticker, interval = null) {
+    if (this._tickFetchController) {
+      try {
+        this._tickFetchController.abort();
+      } catch (e) {}
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this._tickFetchController = controller;
     try {
       const activeInterval = interval || (this.priceChart ? this.priceChart.interval : '1M');
-      const res = await fetch(`/api/ticks/${ticker}?interval=${activeInterval}`);
+      const fetchOpts = controller ? { signal: controller.signal } : undefined;
+      const res = await fetch(`/api/ticks/${ticker}?interval=${activeInterval}`, fetchOpts);
       if (res.ok) {
         const data = await res.json();
         if (this.priceChart && data.candles && this.currentTicker === ticker) {
@@ -547,7 +620,12 @@ class TerminalController {
         }
       }
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       console.warn('Could not load ticks:', e);
+    } finally {
+      if (this._tickFetchController === controller) {
+        this._tickFetchController = null;
+      }
     }
   }
 
@@ -912,6 +990,10 @@ class TerminalController {
 
   escapeHtml(val) {
     return window.escapeHtml(val);
+  }
+
+  safeHttpUrl(rawUrl) {
+    return window.safeHttpUrl ? window.safeHttpUrl(rawUrl) : safeHttpUrl(rawUrl);
   }
 
   fmtNum(val, dec = 2, fallback = 'N/A') {
@@ -2069,6 +2151,7 @@ class TerminalController {
       const isBuy = rating.includes('BUY') || rating.includes('OUTPERFORM');
       const ratingColor = isBuy ? '#00ff66' : '#ffb000';
       const val = ai.valuation_assessment || {};
+      const safeLangfuseUrl = this.safeHttpUrl(ai.langfuse_url);
 
       body.innerHTML = `
         <div style="display: flex; gap: 20px; margin-bottom: 15px; background: #141414; padding: 12px; border: 1px solid #282828;">
@@ -2088,11 +2171,11 @@ class TerminalController {
             <div style="font-size: 11px; color: var(--text-muted);">SOURCE</div>
             <div style="font-size: 12px; color: #fff; margin-top: 3px;">${this.escapeHtml(ai.analyst || 'Autonomous Research Engine')}</div>
           </div>
-          ${ai.langfuse_url ? `
+          ${safeLangfuseUrl ? `
           <div style="border-left: 1px solid #282828; padding-left: 15px;">
             <div style="font-size: 11px; color: var(--text-muted);">OBSERVABILITY</div>
             <div style="margin-top: 3px;">
-              <a href="${this.escapeHtml(ai.langfuse_url)}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 2px 8px; background: #0f2d24; border: 1px solid #00ff66; color: #00ff66; text-decoration: none; font-size: 11px; border-radius: 2px; font-weight: bold;">
+              <a href="${this.escapeHtml(safeLangfuseUrl)}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 2px 8px; background: #0f2d24; border: 1px solid #00ff66; color: #00ff66; text-decoration: none; font-size: 11px; border-radius: 2px; font-weight: bold;">
                 VIEW TRACE &gt;
               </a>
             </div>
@@ -2174,6 +2257,10 @@ class TerminalController {
         traces.forEach(t => {
           const ratingStr = String(t.rating || '');
           const ratingCls = ratingStr.includes('BUY') || ratingStr.includes('OUTPERFORM') ? 'pos' : 'neu';
+          const safeTraceUrl = this.safeHttpUrl(t.url);
+          const traceLinkHtml = safeTraceUrl
+            ? `<a href="${this.escapeHtml(safeTraceUrl)}" target="_blank" rel="noopener noreferrer" style="color: #00f0ff; text-decoration: underline; font-size: 11px;">INSPECT &gt;</a>`
+            : `<span class="neu" style="font-size: 11px;">--</span>`;
           rowsHtml += `
             <tr>
               <td style="color: var(--text-muted); font-size: 11px;">${this.escapeHtml(t.timestamp || '--')}</td>
@@ -2183,14 +2270,17 @@ class TerminalController {
               <td class="text-right">${this.fmtCur(t.target_price, 2)}</td>
               <td class="text-right pos">${this.fmtPct(t.upside_pct, 2)}</td>
               <td class="text-right">
-                <a href="${this.escapeHtml(t.url)}" target="_blank" rel="noopener noreferrer" style="color: #00f0ff; text-decoration: underline; font-size: 11px;">
-                  INSPECT &gt;
-                </a>
+                ${traceLinkHtml}
               </td>
             </tr>
           `;
         });
       }
+
+      const safeExternalUrl = this.safeHttpUrl(stats.external_url || 'https://langfuse.home.gilbertopina.com');
+      const externalLinkHtml = safeExternalUrl
+        ? `<a href="${this.escapeHtml(safeExternalUrl)}" target="_blank" rel="noopener noreferrer" style="color: #00f0ff; text-decoration: underline; font-size: 12px; font-weight: bold;">OPEN LANGFUSE WEB UI &gt;</a>`
+        : `<span class="neu" style="font-size: 12px;">UNAVAILABLE</span>`;
 
       body.innerHTML = `
         <div style="display: flex; gap: 20px; margin-bottom: 15px; background: #141414; padding: 12px; border: 1px solid #282828;">
@@ -2209,9 +2299,7 @@ class TerminalController {
           <div style="border-left: 1px solid #282828; padding-left: 15px;">
             <div style="font-size: 11px; color: var(--text-muted);">EXTERNAL DASHBOARD</div>
             <div style="margin-top: 3px;">
-              <a href="${this.escapeHtml(stats.external_url || 'https://langfuse.home.gilbertopina.com')}" target="_blank" rel="noopener noreferrer" style="color: #00f0ff; text-decoration: underline; font-size: 12px; font-weight: bold;">
-                OPEN LANGFUSE WEB UI &gt;
-              </a>
+              ${externalLinkHtml}
             </div>
           </div>
         </div>
@@ -2263,24 +2351,28 @@ class TerminalController {
 
       const sentiment = String(insd.sentiment || 'NEUTRAL');
       const isBuySentiment = sentiment.includes('BUY');
-      const sentColor = isBuySentiment ? '#00ff66' : '#ff3344';
+      const isSellSentiment = sentiment.includes('SELL');
+      const sentColor = isBuySentiment ? '#00ff66' : (isSellSentiment ? '#ff3344' : 'var(--amber-bright)');
 
       let rowsHtml = '';
       (insd.transactions || []).forEach(t => {
-        const tType = String(t.type || 'Transaction');
-        const isSale = tType.includes('Sale');
-        const typeColor = isSale ? '#ff3344' : '#00ff66';
-        const sharesNum = Number(t.shares || 0);
+        const tType = String(t.type || 'Unknown');
+        const isPurchase = tType === 'Purchase (P)';
+        const isSale = tType === 'Sale (S)';
+        const typeColor = isPurchase ? '#00ff66' : (isSale ? '#ff3344' : 'var(--amber-bright)');
+        const signPrefix = isPurchase ? '+' : (isSale ? '-' : '');
+        const sharesDisplay = t.shares != null ? `${signPrefix}${Number(t.shares).toLocaleString()}` : 'N/A';
+        const sharesOwnedDisplay = t.shares_owned != null ? Number(t.shares_owned).toLocaleString() : 'Unknown';
         rowsHtml += `
           <tr>
             <td>${this.escapeHtml(t.date || '--')}</td>
             <td><strong style="color: #fff;">${this.escapeHtml(t.name || 'Insider')}</strong></td>
             <td class="neu">${this.escapeHtml(t.title || '--')}</td>
             <td style="color: ${typeColor}; font-weight: bold;">${this.escapeHtml(tType)}</td>
-            <td class="text-right" style="color: ${typeColor};">${isSale ? '-' : '+'}${sharesNum.toLocaleString()}</td>
+            <td class="text-right" style="color: ${typeColor};">${sharesDisplay}</td>
             <td class="text-right">${this.fmtCur(t.price, 2)}</td>
             <td class="text-right" style="font-weight: bold; color: ${typeColor};">${this.fmtCur(t.value, 0)}</td>
-            <td class="text-right neu">${Number(t.shares_owned || 0).toLocaleString()}</td>
+            <td class="text-right neu">${sharesOwnedDisplay}</td>
           </tr>
         `;
       });
@@ -2347,18 +2439,22 @@ class TerminalController {
 
       let rowsHtml = '';
       (hds.holders || []).forEach(h => {
-        const chgNum = Number(h.change_shares || 0);
+        const rankDisplay = h.rank != null ? this.escapeHtml(h.rank) : '--';
+        const sharesDisplay = h.shares != null ? Number(h.shares).toLocaleString() : 'N/A';
+        const hasChange = h.change_shares != null;
+        const chgNum = hasChange ? Number(h.change_shares) : 0;
         const isPos = chgNum >= 0;
-        const chgColor = isPos ? '#00ff66' : '#ff3344';
+        const chgColor = !hasChange ? 'var(--text-muted)' : (isPos ? '#00ff66' : '#ff3344');
         const sign = isPos ? '+' : '';
+        const chgDisplay = hasChange ? `${sign}${chgNum.toLocaleString()}` : 'Not Reported';
         rowsHtml += `
           <tr>
-            <td class="text-center" style="color: var(--amber-bright); font-weight: bold;">${this.escapeHtml(h.rank || '--')}</td>
+            <td class="text-center" style="color: var(--amber-bright); font-weight: bold;">${rankDisplay}</td>
             <td><strong style="color: #fff;">${this.escapeHtml(h.name || 'Institutional Manager')}</strong></td>
-            <td class="text-right">${Number(h.shares || 0).toLocaleString()}</td>
+            <td class="text-right">${sharesDisplay}</td>
             <td class="text-right" style="color: var(--amber-bright); font-weight: bold;">$${this.fmtNum(h.value_b, 2)}B</td>
             <td class="text-right" style="color: #00f0ff; font-weight: bold;">${this.fmtPct(h.pct_float, 2, false)}</td>
-            <td class="text-right" style="color: ${chgColor};">${sign}${chgNum.toLocaleString()}</td>
+            <td class="text-right" style="color: ${chgColor};">${chgDisplay}</td>
             <td class="text-right neu">${this.escapeHtml(h.date || '--')}</td>
           </tr>
         `;
@@ -2442,10 +2538,11 @@ class TerminalController {
         const barColor = prob >= 65 ? '#00ff66' : (prob <= 35 ? '#ff3344' : '#ffb000');
         const clampProb = Math.max(2, Math.min(98, prob));
 
-        const safeSlug = this.escapeHtml(m.slug || '');
-        const polyUrl = safeSlug ? `https://polymarket.com/event/${safeSlug}` : 'https://polymarket.com';
+        const rawSlug = String(m.slug || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        const rawPolyUrl = m.url ? this.safeHttpUrl(m.url) : (rawSlug ? `https://polymarket.com/event/${rawSlug}` : 'https://polymarket.com');
+        const polyUrl = this.safeHttpUrl(rawPolyUrl) || 'https://polymarket.com';
         rowsHtml += `
-          <tr class="poly-market-row" data-url="${polyUrl}" style="cursor: pointer;" title="Click to open contract on Polymarket.com">
+          <tr class="poly-market-row" data-url="${this.escapeHtml(polyUrl)}" style="cursor: pointer;" title="Click to open contract on Polymarket.com">
             <td><span class="badge" style="font-size: 9px; padding: 1px 5px;">${this.escapeHtml(m.category || 'EVENT')}</span></td>
             <td style="max-width: 360px;">
               <div style="color: #fff; font-weight: bold;">${this.escapeHtml(m.question || m.slug)} <span style="color: var(--amber-dim); font-size: 9px; margin-left: 4px;">[OPEN &nearr;]</span></div>
@@ -2519,8 +2616,8 @@ class TerminalController {
       `;
       body.querySelectorAll('.poly-market-row').forEach(row => {
         row.addEventListener('click', () => {
-          const url = row.dataset.url;
-          if (url) window.open(url, '_blank', 'noopener,noreferrer');
+          const safeUrl = this.safeHttpUrl(row.dataset.url);
+          if (safeUrl) window.open(safeUrl, '_blank', 'noopener,noreferrer');
         });
       });
       this.setupModalExport(body.querySelector('table'), 'POLYMARKET_EVENT_CONTRACTS.csv');
@@ -2619,11 +2716,15 @@ class TerminalController {
     newsItems.forEach(n => {
       const sentClass = n.sentiment === 'BULLISH' ? 'pos' : (n.sentiment === 'BEARISH' ? 'neg' : 'neu');
       const safeTicker = this.escapeHtml(n.ticker);
+      const safeNewsUrl = this.safeHttpUrl(n.url || n.link);
+      const headlineHtml = safeNewsUrl
+        ? `<a href="${this.escapeHtml(safeNewsUrl)}" target="_blank" rel="noopener noreferrer" style="color: inherit; text-decoration: none;">${this.escapeHtml(n.headline)}</a>`
+        : this.escapeHtml(n.headline);
       html += `
         <div class="news-item" style="cursor: pointer;" data-ticker="${safeTicker}" title="Click to load ${safeTicker}">
           <div class="news-time">${this.escapeHtml(n.time)}</div>
           <div class="news-ticker">${safeTicker}</div>
-          <div class="news-headline">${this.escapeHtml(n.headline)}</div>
+          <div class="news-headline">${headlineHtml}</div>
           <div class="news-tag ${sentClass}">${this.escapeHtml(n.source)}</div>
         </div>
       `;

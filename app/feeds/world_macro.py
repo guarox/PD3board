@@ -131,7 +131,8 @@ class WorldMacroFeed:
             with urllib.request.urlopen(req, timeout=1.0) as res:
                 payload = json.loads(res.read().decode())
                 return payload.get("chart", {}).get("result", [{}])[0].get("meta", {})
-        except Exception:
+        except Exception as e:
+            logger.warning("Failed to fetch Yahoo meta for %s: %s", symbol, e)
             return None
 
     def get_wcrs(self) -> List[Dict[str, Any]]:
@@ -146,6 +147,7 @@ class WorldMacroFeed:
         for c in CURRENCY_MAPPING:
             code = c["code"]
             meta = self._fetch_yahoo_meta(c["yahoo"])
+            is_fallback = False
             if meta and meta.get("regularMarketPrice") is not None:
                 spot = round(float(meta["regularMarketPrice"]), 4)
                 prev_close = meta.get("chartPreviousClose") or meta.get("previousClose") or spot
@@ -156,11 +158,11 @@ class WorldMacroFeed:
                 range_high = meta.get("fiftyTwoWeekHigh", "N/A")
                 range_52w = f"{range_low} - {range_high}" if range_low != "N/A" else "N/A"
             else:
+                is_fallback = True
                 spot = c["default_spot"]
                 chg = 0.0
                 chg_pct = 0.0
                 range_52w = "N/A"
-
             if chg_pct >= 0.4:
                 bias = "STRONG BID / RALLY"
             elif chg_pct >= 0.15:
@@ -172,7 +174,7 @@ class WorldMacroFeed:
             else:
                 bias = "SELLING PRESSURE"
 
-            results.append({
+            item = {
                 "code": code,
                 "name": c["name"],
                 "spot": spot,
@@ -180,7 +182,10 @@ class WorldMacroFeed:
                 "change_pct": chg_pct,
                 "range_52w": range_52w,
                 "bias": bias
-            })
+            }
+            if is_fallback:
+                item["is_fallback"] = True
+            results.append(item)
 
         sorted_results = sorted(results, key=lambda x: x["change_pct"], reverse=True)
         self.cached_wcrs = sorted_results
@@ -198,6 +203,7 @@ class WorldMacroFeed:
         results = []
         for com in COMMODITY_MAPPING:
             meta = self._fetch_yahoo_meta(com["yahoo"])
+            is_fallback = False
             if meta and meta.get("regularMarketPrice") is not None:
                 price = round(float(meta["regularMarketPrice"]), 2)
                 prev_close = meta.get("chartPreviousClose") or meta.get("previousClose") or price
@@ -205,11 +211,12 @@ class WorldMacroFeed:
                 chg = round(price - prev_close, 2)
                 chg_pct = round((chg / prev_close) * 100, 2) if prev_close else 0.0
             else:
+                is_fallback = True
                 price = com["default_price"]
                 chg = 0.0
                 chg_pct = 0.0
 
-            results.append({
+            item = {
                 "symbol": com["symbol"],
                 "name": com["name"],
                 "category": com["category"],
@@ -217,7 +224,10 @@ class WorldMacroFeed:
                 "change": chg,
                 "change_pct": chg_pct,
                 "unit": com["unit"]
-            })
+            }
+            if is_fallback:
+                item["is_fallback"] = True
+            results.append(item)
 
         self.cached_fdm = results
         self.fdm_last_fetch = now
@@ -234,7 +244,7 @@ class WorldMacroFeed:
                 live_3m = round(float(irx_quotes[0]["regularMarketPrice"]), 2)
                 base["effective_fed_funds_rate"] = f"{live_3m}%"
         except Exception as e:
-            logger.debug("Failed to enrich WIRP with live ^IRX rate: %s", e)
+            logger.warning("Failed to enrich WIRP with live ^IRX rate: %s", e)
         return base
 
     async def get_wcrs_async(self) -> List[Dict[str, Any]]:
@@ -257,6 +267,7 @@ class WorldMacroFeed:
         for c in CURRENCY_MAPPING:
             code = c["code"]
             q = quote_map.get(c["yahoo"].upper())
+            is_fallback = False
             if q and q.get("regularMarketPrice") is not None:
                 spot = round(float(q["regularMarketPrice"]), 4)
                 prev_close = q.get("regularMarketPreviousClose") or spot
@@ -267,11 +278,11 @@ class WorldMacroFeed:
                 range_high = q.get("fiftyTwoWeekHigh", "N/A")
                 range_52w = f"{range_low} - {range_high}" if range_low != "N/A" and range_high != "N/A" else "N/A"
             else:
+                is_fallback = True
                 spot = c["default_spot"]
                 chg = 0.0
                 chg_pct = 0.0
                 range_52w = "N/A"
-
             if chg_pct >= 0.4:
                 bias = "STRONG BID / RALLY"
             elif chg_pct >= 0.15:
@@ -283,7 +294,7 @@ class WorldMacroFeed:
             else:
                 bias = "SELLING PRESSURE"
 
-            results.append({
+            item = {
                 "code": code,
                 "name": c["name"],
                 "spot": spot,
@@ -291,7 +302,10 @@ class WorldMacroFeed:
                 "change_pct": chg_pct,
                 "range_52w": range_52w,
                 "bias": bias
-            })
+            }
+            if is_fallback:
+                item["is_fallback"] = True
+            results.append(item)
 
         sorted_results = sorted(results, key=lambda x: x["change_pct"], reverse=True)
         self.cached_wcrs = sorted_results
@@ -317,16 +331,18 @@ class WorldMacroFeed:
         results = []
         for com in COMMODITY_MAPPING:
             q = quote_map.get(com["yahoo"].upper())
+            is_fallback = False
             if q and q.get("regularMarketPrice") is not None:
                 price = round(float(q["regularMarketPrice"]), 2)
                 chg = round(float(q.get("regularMarketChange", 0.0)), 2)
                 chg_pct = round(float(q.get("regularMarketChangePercent", 0.0)), 2)
             else:
+                is_fallback = True
                 price = com["default_price"]
                 chg = 0.0
                 chg_pct = 0.0
 
-            results.append({
+            item = {
                 "symbol": com["symbol"],
                 "name": com["name"],
                 "category": com["category"],
@@ -334,7 +350,10 @@ class WorldMacroFeed:
                 "change": chg,
                 "change_pct": chg_pct,
                 "unit": com["unit"]
-            })
+            }
+            if is_fallback:
+                item["is_fallback"] = True
+            results.append(item)
 
         self.cached_fdm = results
         self.fdm_last_fetch = now
