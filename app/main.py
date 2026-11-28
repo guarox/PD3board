@@ -6,8 +6,9 @@ import os
 import threading
 import time
 from typing import Set, Dict, Any, List
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,7 +17,6 @@ from app.config import Config
 from app.engine.command_parser import CommandParser
 from app.engine.orderbook import OrderBook
 from app.engine.tick_buffer import TickBuffer, Tick, Candle
-from app.feeds.binance import BinanceFeed
 from app.feeds.coinbase import CoinbaseFeed
 from app.feeds.equities import EquitiesFeed
 from app.feeds.news import NewsFeed
@@ -55,14 +55,29 @@ def _read_app_version() -> str:
 APP_VERSION = _read_app_version()
 app = FastAPI(title="PD3board Financial Workstation", version=APP_VERSION, lifespan=lifespan)
 
+CORS_ALLOWED_ORIGINS: List[str] = [
+    o.strip()
+    for o in os.environ.get(
+        "CORS_ALLOW_ORIGINS",
+        "https://pd3board.gilbertopina.com,https://pd3board.home.gilbertopina.com,http://localhost:8000",
+    ).split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.environ.get("CORS_ALLOW_ORIGINS", "https://pd3board.gilbertopina.com,https://pd3board.home.gilbertopina.com,http://localhost:8000").split(","),
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=CORS_ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
+
+def _validate_symbol(symbol: str) -> str:
+    sym = (symbol or "").strip().upper()
+    if not CommandParser.is_valid_ticker(sym):
+        raise HTTPException(status_code=400, detail="Invalid ticker symbol")
+    return sym
 
 @app.middleware("http")
 async def static_cache_coherency_middleware(request: Request, call_next):
@@ -85,17 +100,19 @@ ai_research_feed = AIResearchFeed()
 polymarket_feed = PolymarketFeed()
 
 MAX_TRACKED_SYMBOLS = 256
+ORDERBOOK_SYNTH_TTL_SEC = 5.0
 _state_lock = threading.RLock()
 _background_tasks: List[asyncio.Task] = []
+_orderbook_synth_ts: Dict[str, float] = {}
+_tick_buffer_sync_ts: Dict[str, float] = {}
 
 # Global In-Memory State
 orderbooks: Dict[str, OrderBook] = {
-    Config.DEFAULT_CRYPTO: OrderBook(Config.DEFAULT_CRYPTO),
+    Config.DEFAULT_CRYPTO: OrderBook(Config.DEFAULT_CRYPTO, max_depth=Config.MAX_ORDERBOOK_DEPTH),
 }
 tick_buffers: Dict[str, TickBuffer] = {
-    Config.DEFAULT_CRYPTO: TickBuffer(Config.DEFAULT_CRYPTO),
+    Config.DEFAULT_CRYPTO: TickBuffer(Config.DEFAULT_CRYPTO, max_ticks=Config.MAX_TICKS_BUFFER),
 }
-
 def _evict_if_needed(store: Dict[str, Any], max_size: int = MAX_TRACKED_SYMBOLS):
     with _state_lock:
         while len(store) >= max_size:
@@ -109,9 +126,8 @@ def sync_tick_buffer_with_real_candles(sym: str) -> TickBuffer:
             tb = tick_buffers[sym]
         else:
             _evict_if_needed(tick_buffers, MAX_TRACKED_SYMBOLS)
-            tb = TickBuffer(sym)
+            tb = TickBuffer(sym, max_ticks=Config.MAX_TICKS_BUFFER)
             tick_buffers[sym] = tb
-
     # Attempt to load real historical 1-minute intraday candles from upstream (e.g. Yahoo Finance)
     real_candles = equities_feed.get_historical_candles(sym)
     if real_candles:
@@ -136,6 +152,8 @@ def sync_tick_buffer_with_real_candles(sym: str) -> TickBuffer:
             )
         tb.upsert_candles(candle_objs, max_candles=3000)
 
+    with _state_lock:
+        _tick_buffer_sync_ts[sym] = time.time()
     return tb
 
 def get_or_create_tick_buffer(sym: str) -> TickBuffer:
@@ -231,16 +249,20 @@ def _get_orderbook_tick_and_decimals(price: float):
 def get_or_create_orderbook(sym: str) -> OrderBook:
     sym = sym.upper()
     with _state_lock:
-        if sym == Config.DEFAULT_CRYPTO and sym in orderbooks and orderbooks[sym].bids:
-            return orderbooks[sym]
-
-        if sym not in orderbooks or not orderbooks[sym].bids:
-            if sym not in orderbooks:
-                _evict_if_needed(orderbooks, MAX_TRACKED_SYMBOLS)
-            orderbooks[sym] = OrderBook(sym)
-
+        if sym not in orderbooks:
+            _evict_if_needed(orderbooks, MAX_TRACKED_SYMBOLS)
+            orderbooks[sym] = OrderBook(sym, max_depth=Config.MAX_ORDERBOOK_DEPTH)
         ob = orderbooks[sym]
-    if not ob.bids or sym != Config.DEFAULT_CRYPTO:
+        last_synth = _orderbook_synth_ts.get(sym, 0.0)
+
+    with ob._lock:
+        has_bids = bool(ob.bids)
+
+    if sym == Config.DEFAULT_CRYPTO and has_bids:
+        return ob
+
+    now_ts = time.time()
+    if not has_bids or (sym != Config.DEFAULT_CRYPTO and (now_ts - last_synth) >= ORDERBOOK_SYNTH_TTL_SEC):
         price = equities_feed.get_security_price(sym, prefer_live=True)
         tick, dec = _get_orderbook_tick_and_decimals(price)
 
@@ -253,13 +275,24 @@ def get_or_create_orderbook(sym: str) -> OrderBook:
             ask_sz = round(10.0 + (hash(f"{sym}_a_{i}") % 80) * 1.5, 2)
             raw_bids.append([bid_p, bid_sz])
             raw_asks.append([ask_p, ask_sz])
-        ob.update_levels(raw_bids, raw_asks, update_id=int(time.time() * 1000))
+        ob.update_levels(raw_bids, raw_asks, update_id=int(now_ts * 1000))
+        with _state_lock:
+            _orderbook_synth_ts[sym] = now_ts
     return ob
 
 active_connections: Set[WebSocket] = set()
 
 class CommandRequest(BaseModel):
     command: str
+
+async def _safe_close_ws(ws: Any):
+    if hasattr(ws, "close"):
+        try:
+            res = ws.close()
+            if asyncio.iscoroutine(res):
+                await asyncio.wait_for(res, timeout=1.0)
+        except Exception:
+            pass
 
 async def broadcast(message: Dict[str, Any]):
     if not active_connections:
@@ -271,13 +304,15 @@ async def broadcast(message: Dict[str, Any]):
         return_exceptions=True,
     )
     dead_connections = {ws for ws, res in zip(clients, results) if isinstance(res, Exception)}
-    active_connections.difference_update(dead_connections)
+    if dead_connections:
+        active_connections.difference_update(dead_connections)
+        await asyncio.gather(*(_safe_close_ws(ws) for ws in dead_connections), return_exceptions=True)
 
 async def on_binance_tick(symbol: str, price: float, size: float, side: str):
     with _state_lock:
         if symbol not in tick_buffers:
             _evict_if_needed(tick_buffers, MAX_TRACKED_SYMBOLS)
-            tick_buffers[symbol] = TickBuffer(symbol)
+            tick_buffers[symbol] = TickBuffer(symbol, max_ticks=Config.MAX_TICKS_BUFFER)
         tb = tick_buffers[symbol]
     tick = tb.add_tick(price, size, side)
     await broadcast({
@@ -293,7 +328,7 @@ async def on_binance_depth(symbol: str, bids: list, asks: list, update_id: int):
     with _state_lock:
         if symbol not in orderbooks:
             _evict_if_needed(orderbooks, MAX_TRACKED_SYMBOLS)
-            orderbooks[symbol] = OrderBook(symbol)
+            orderbooks[symbol] = OrderBook(symbol, max_depth=Config.MAX_ORDERBOOK_DEPTH)
         ob = orderbooks[symbol]
     ob.update_levels(bids, asks, update_id)
     await broadcast({
@@ -301,13 +336,6 @@ async def on_binance_depth(symbol: str, bids: list, asks: list, update_id: int):
         "symbol": symbol,
         "data": ob.get_snapshot()
     })
-
-binance_feed = BinanceFeed(
-    symbol=Config.DEFAULT_CRYPTO,
-    on_tick=on_binance_tick,
-    on_depth=on_binance_depth
-)
-
 coinbase_feed = CoinbaseFeed(
     symbol="BTC-USD",
     on_tick=on_binance_tick,
@@ -418,31 +446,35 @@ async def startup_event():
 
     # Pre-populate equity and crypto tick buffers in the background so Uvicorn binds :8000 immediately
     async def bootstrap_crypto():
-        def _warm_equities():
-            for sym in list(equities_feed.equities.keys()) + list(equities_feed.indices.keys()):
-                get_or_create_tick_buffer(sym)
-                get_or_create_orderbook(sym)
+        try:
+            def _warm_equities():
+                for sym in list(equities_feed.equities.keys()) + list(equities_feed.indices.keys()):
+                    get_or_create_tick_buffer(sym)
+                    get_or_create_orderbook(sym)
 
-        await asyncio.to_thread(_warm_equities)
-        for prod in ["BTC-USD", "ETH-USD", "SOL-USD"]:
-            candles = await coinbase_feed.fetch_historical_candles(prod, granularity=60)
-            if candles:
-                sym_base = prod.split("-")[0]
-                for target_sym in [prod.replace("-", ""), f"{sym_base}USDT", sym_base]:
-                    tb = get_or_create_tick_buffer(target_sym)
-                    candle_objs = [
-                        Candle(
-                            time=(int(c["time"]) // 60) * 60,
-                            open=float(c["open"]),
-                            high=float(c["high"]),
-                            low=float(c["low"]),
-                            close=float(c["close"]),
-                            volume=float(c["volume"])
-                        )
-                        for c in candles
-                    ]
-                    tb.upsert_candles(candle_objs)
-
+            await asyncio.to_thread(_warm_equities)
+            for prod in ["BTC-USD", "ETH-USD", "SOL-USD"]:
+                candles = await coinbase_feed.fetch_historical_candles(prod, granularity=60)
+                if candles:
+                    sym_base = prod.split("-")[0]
+                    for target_sym in [prod.replace("-", ""), f"{sym_base}USDT", sym_base]:
+                        tb = await asyncio.to_thread(get_or_create_tick_buffer, target_sym)
+                        candle_objs = [
+                            Candle(
+                                time=(int(c["time"]) // 60) * 60,
+                                open=float(c["open"]),
+                                high=float(c["high"]),
+                                low=float(c["low"]),
+                                close=float(c["close"]),
+                                volume=float(c["volume"])
+                            )
+                            for c in candles
+                        ]
+                        tb.upsert_candles(candle_objs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Error in bootstrap_crypto task: {e}")
     _background_tasks.clear()
     _background_tasks.extend([
         asyncio.create_task(bootstrap_crypto()),
@@ -599,28 +631,33 @@ async def get_eco():
 
 @app.get("/api/des/{symbol}")
 async def get_des(symbol: str):
-    res = await equities_feed.get_security_description_async(symbol)
-    return normalize_contract_payload("DES", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await equities_feed.get_security_description_async(sym)
+    return normalize_contract_payload("DES", res, sym)
 
 @app.get("/api/anr/{symbol}")
 async def get_anr(symbol: str):
-    res = await equities_feed.get_analyst_recommendations_async(symbol)
-    return normalize_contract_payload("ANR", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await equities_feed.get_analyst_recommendations_async(sym)
+    return normalize_contract_payload("ANR", res, sym)
 
 @app.get("/api/fa/{symbol}")
 async def get_fa(symbol: str):
-    res = await equities_feed.get_financial_analysis_async(symbol)
-    return normalize_contract_payload("FA", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await equities_feed.get_financial_analysis_async(sym)
+    return normalize_contract_payload("FA", res, sym)
 
 @app.get("/api/rv/{symbol}")
 async def get_rv(symbol: str):
-    res = await equities_feed.get_relative_valuation_async(symbol)
-    return normalize_contract_payload("RV", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await equities_feed.get_relative_valuation_async(sym)
+    return normalize_contract_payload("RV", res, sym)
 
 @app.get("/api/ee/{symbol}")
 async def get_ee(symbol: str):
-    res = await equities_feed.get_earnings_estimates_async(symbol)
-    return normalize_contract_payload("EE", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await equities_feed.get_earnings_estimates_async(sym)
+    return normalize_contract_payload("EE", res, sym)
 
 @app.get("/api/wirp")
 async def get_wirp():
@@ -629,16 +666,21 @@ async def get_wirp():
 
 @app.get("/api/wcrs")
 async def get_wcrs():
-    return await world_macro_feed.get_wcrs_async()
+    res = await world_macro_feed.get_wcrs_async()
+    normalized = normalize_contract_payload("WCRS", res)
+    return normalized.get("currencies", [])
 
 @app.get("/api/fdm")
 async def get_fdm():
-    return await world_macro_feed.get_fdm_async()
+    res = await world_macro_feed.get_fdm_async()
+    normalized = normalize_contract_payload("FDM", res)
+    return normalized.get("commodities", [])
 
 @app.get("/api/options/{symbol}")
 async def get_options(symbol: str):
-    res = await options_feed.get_options_chain_async(symbol)
-    return normalize_contract_payload("OMON", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await options_feed.get_options_chain_async(sym)
+    return normalize_contract_payload("OMON", res, sym)
 
 @app.get("/api/heatmap")
 async def get_heatmap():
@@ -647,19 +689,21 @@ async def get_heatmap():
 
 @app.get("/api/insiders/{symbol}")
 async def get_insiders(symbol: str):
-    res = await insider_holdings_feed.get_insider_transactions_async(symbol)
-    return normalize_contract_payload("INSD", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await insider_holdings_feed.get_insider_transactions_async(sym)
+    return normalize_contract_payload("INSD", res, sym)
 
 @app.get("/api/holders/{symbol}")
 async def get_holders(symbol: str):
-    res = await insider_holdings_feed.get_institutional_holders_async(symbol)
-    return normalize_contract_payload("HDS", res, symbol)
+    sym = _validate_symbol(symbol)
+    res = await insider_holdings_feed.get_institutional_holders_async(sym)
+    return normalize_contract_payload("HDS", res, sym)
 
 @app.get("/api/research/{symbol}")
 async def get_research(symbol: str):
-    res = await ai_research_feed.generate_research_memo_async(symbol)
-    return normalize_contract_payload("AI", res, symbol)
-
+    sym = _validate_symbol(symbol)
+    res = await ai_research_feed.generate_research_memo_async(sym)
+    return normalize_contract_payload("AI", res, sym)
 @app.get("/api/langfuse/stats")
 async def get_langfuse_stats():
     return ai_research_feed.get_langfuse_telemetry()
@@ -707,7 +751,7 @@ async def get_help():
 
 @app.get("/api/orderbook/{symbol}")
 async def get_orderbook(symbol: str):
-    sym = symbol.upper()
+    sym = _validate_symbol(symbol)
     ob = await asyncio.to_thread(get_or_create_orderbook, sym)
     return ob.get_snapshot() if ob else {}
 
@@ -722,14 +766,23 @@ async def get_market_status():
 
 @app.get("/api/ticks/{symbol}")
 async def get_ticks(symbol: str, interval: str = "1M"):
-    sym = symbol.upper().strip()
+    sym = _validate_symbol(symbol)
     norm_interval = interval.upper() if interval else "1M"
     if norm_interval not in {"1M", "5M", "15M", "1H", "1D"}:
         norm_interval = "1M"
 
+    with _state_lock:
+        prev_sync = _tick_buffer_sync_ts.get(sym, 0.0)
     tb = await asyncio.to_thread(get_or_create_tick_buffer, sym)
+    with _state_lock:
+        after_sync = _tick_buffer_sync_ts.get(sym, 0.0)
+
     if norm_interval == "1M":
-        if sym not in ("BTC", "ETH", "SOL", "BTCUSD", "BTCUSDT", "ETHUSD", "ETHUSDT", "SOLUSD", "SOLUSDT"):
+        if (
+            after_sync == prev_sync
+            and (time.time() - after_sync) >= 5.0
+            and sym not in ("BTC", "ETH", "SOL", "BTCUSD", "BTCUSDT", "ETHUSD", "ETHUSDT", "SOLUSD", "SOLUSDT")
+        ):
             await asyncio.to_thread(sync_tick_buffer_with_real_candles, sym)
         return {
             "symbol": sym,
@@ -747,9 +800,39 @@ async def get_ticks(symbol: str, interval: str = "1M"):
         "ticks": tb.get_recent_ticks()
     }
 
+
+def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
+    origin = (websocket.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    if "*" in CORS_ALLOWED_ORIGINS or origin in CORS_ALLOWED_ORIGINS:
+        return True
+    host = (websocket.headers.get("host") or "").strip().lower()
+    if host:
+        parsed_origin = urlparse(origin)
+        if parsed_origin.netloc.lower() == host:
+            return True
+    return False
+
+
 @app.websocket("/ws/stream")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
+
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
+
+    if len(active_connections) >= Config.MAX_WS_CONNECTIONS:
+        await websocket.close(code=1013)
+        return
+
+    active_connections.add(websocket)
+    msg_window_start = time.monotonic()
+    msg_count = 0
+    MAX_MSGS_PER_WINDOW = 30
+    WINDOW_SECONDS = 5.0
+
     try:
         term_id = os.getenv("TERMINAL_ID") or os.getenv("HOSTNAME") or "PD3-WORKSTATION-01"
         # Send initial snapshot upon connection
@@ -775,7 +858,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
         await websocket.send_text(json.dumps({
             "type": "news",
-            "data": news_feed.get_latest_news()
+            "data": await news_feed.get_latest_news_async()
         }))
 
         await websocket.send_text(json.dumps({
@@ -783,14 +866,27 @@ async def websocket_endpoint(websocket: WebSocket):
             "data": await yield_curve_feed.get_curve_async()
         }))
 
-        active_connections.add(websocket)
-
         while True:
             raw_text = await websocket.receive_text()
+            if len(raw_text.encode("utf-8")) > Config.MAX_WS_MSG_BYTES:
+                logger.warning("Closing WebSocket connection: message exceeded MAX_WS_MSG_BYTES")
+                await websocket.close(code=1009)
+                break
+
+            now_mono = time.monotonic()
+            if now_mono - msg_window_start > WINDOW_SECONDS:
+                msg_window_start = now_mono
+                msg_count = 0
+            msg_count += 1
+            if msg_count > MAX_MSGS_PER_WINDOW:
+                logger.warning("Closing WebSocket connection: message rate limit exceeded")
+                await websocket.close(code=1008)
+                break
+
             try:
                 msg = json.loads(raw_text)
-                if msg.get("action") == "command":
-                    parsed = CommandParser.parse(msg.get("command", ""))
+                if isinstance(msg, dict) and msg.get("action") == "command":
+                    parsed = CommandParser.parse(str(msg.get("command", "")))
                     await websocket.send_text(json.dumps({
                         "type": "command_result",
                         "parsed": parsed
@@ -799,7 +895,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 logger.error(f"Error processing client message: {e}")
 
     except WebSocketDisconnect:
-        active_connections.discard(websocket)
+        pass
     except Exception as e:
         logger.error(f"WebSocket connection error: {e}")
+    finally:
         active_connections.discard(websocket)

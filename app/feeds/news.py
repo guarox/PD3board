@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 from email.utils import parsedate_to_datetime
+import html
 import logging
 import re
 import time
@@ -170,7 +171,7 @@ class NewsFeed:
                         if title_el is not None and title_el.text:
                             raw_title = title_el.text.strip()
                             clean_headline = re.sub(r"\s+", " ", raw_title).strip()
-                            clean_headline = clean_headline.replace("&amp;", "&").replace("&quot;", '"')
+                            clean_headline = html.unescape(clean_headline)
 
                             dt = None
                             if date_el is not None and date_el.text:

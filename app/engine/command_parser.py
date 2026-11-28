@@ -18,10 +18,34 @@ FUNCTION_ALIASES = {
     "PRED": "POLY",
     "PM": "POLY"
 }
-VALID_TICKER_RE = re.compile(r"^[A-Z0-9.^=/_-]{1,16}$")
+VALID_TICKER_RE = re.compile(r"^[A-Z0-9.^=_-]{1,16}$")
+GOVT_TICKER_RE = re.compile(r"^US\d{1,2}[MY]$")
+CRYPTO_EXACT_TICKERS = {"BTC", "ETH", "SOL", "DOGE", "BNB", "ADA", "XRP"}
+CRYPTO_SUFFIXES = ("USDT", "USD", "=X")
+
+
+def is_valid_ticker(symbol: str) -> bool:
+    if not symbol or not isinstance(symbol, str):
+        return False
+    sym = symbol.strip().upper()
+    if ".." in sym:
+        return False
+    return bool(VALID_TICKER_RE.match(sym))
+
+
+def _infer_sector(ticker: str) -> str:
+    if ticker in {"SPX", "NDX", "DJI", "VIX", "RUT"}:
+        return "INDEX"
+    if ticker in CRYPTO_EXACT_TICKERS or ticker.endswith(CRYPTO_SUFFIXES):
+        return "CRNCY"
+    if GOVT_TICKER_RE.match(ticker):
+        return "GOVT"
+    return "EQUITY"
+
 
 class CommandParser:
     VALID_TICKER_RE = VALID_TICKER_RE
+    is_valid_ticker = staticmethod(is_valid_ticker)
     """
     Parses Bloomberg-style terminal commands:
     Pattern: <TICKER> [SECTOR] [FUNCTION] <GO>
@@ -55,25 +79,18 @@ class CommandParser:
                 "raw": raw_command
             }
 
-        # Check for prefix function syntax (e.g. "FA AAPL", "DES ETHUSDT", "OMON NVDA")
-        if len(tokens) >= 2 and tokens[0] in FUNCTIONS and tokens[1] not in FUNCTIONS and tokens[1] not in SECTORS:
+        # Check for prefix function syntax (e.g. "FA AAPL", "DES ETHUSDT", "OMON NVDA", "DES AI", "FA PM")
+        if len(tokens) >= 2 and tokens[0] in FUNCTIONS and tokens[1] not in SECTORS:
             fn = FUNCTION_ALIASES.get(tokens[0], tokens[0])
             ticker = tokens[1]
-            if not VALID_TICKER_RE.match(ticker):
+            if not is_valid_ticker(ticker):
                 return {"valid": False, "error": f"Invalid ticker symbol: {ticker}"}
             sector = None
             if len(tokens) >= 3 and tokens[2] in SECTORS:
                 sector = tokens[2]
 
             if not sector:
-                if ticker in {"SPX", "NDX", "DJI", "VIX", "RUT"}:
-                    sector = "INDEX"
-                elif any(c in ticker for c in ["USDT", "BTC", "ETH", "SOL", "USD"]):
-                    sector = "CRNCY"
-                elif ticker.startswith("US") and ticker.endswith("Y"):
-                    sector = "GOVT"
-                else:
-                    sector = "EQUITY"
+                sector = _infer_sector(ticker)
 
             return {
                 "valid": True,
@@ -84,7 +101,7 @@ class CommandParser:
             }
 
         ticker = tokens[0]
-        if not VALID_TICKER_RE.match(ticker):
+        if not is_valid_ticker(ticker):
             return {"valid": False, "error": f"Invalid ticker symbol: {ticker}"}
         sector = None
         function = "GP"  # Default function is Price Graph
@@ -98,15 +115,7 @@ class CommandParser:
 
         # Infer sector if omitted
         if not sector:
-            if ticker in {"SPX", "NDX", "DJI", "VIX", "RUT"}:
-                sector = "INDEX"
-            elif any(c in ticker for c in ["USDT", "BTC", "ETH", "SOL", "USD"]):
-                sector = "CRNCY"
-            elif ticker.startswith("US") and ticker.endswith("Y"):
-                sector = "GOVT"
-            else:
-                sector = "EQUITY"
-
+            sector = _infer_sector(ticker)
         return {
             "valid": True,
             "ticker": ticker,

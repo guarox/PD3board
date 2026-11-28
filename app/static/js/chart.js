@@ -5,6 +5,16 @@
  * and live-updating technical indicators (SMA 20, SMA 50, Bollinger Bands, RSI, MACD).
  */
 
+function escapeHtml(val) {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 class PriceChart {
   constructor(containerId) {
     let target = typeof containerId === 'string' ? document.getElementById(containerId) : containerId;
@@ -134,8 +144,9 @@ class PriceChart {
   updateHud(bar) {
     if (!this.hudElement) return;
     const targetBar = bar || (this.candles.length ? this.candles[this.candles.length - 1] : null);
-    const safeSym = window.escapeHtml ? window.escapeHtml(this.symbol) : this.symbol;
-    const safeInt = window.escapeHtml ? window.escapeHtml(this.interval) : this.interval;
+    const esc = (typeof window !== 'undefined' && window.escapeHtml) ? window.escapeHtml : escapeHtml;
+    const safeSym = esc(this.symbol);
+    const safeInt = esc(this.interval);
 
     if (!targetBar) {
       this.hudElement.innerHTML = `
@@ -165,13 +176,15 @@ class PriceChart {
     const low = Number(targetBar.low);
     const close = Number(targetBar.close);
     const vol = Number(targetBar.volume || 0);
-    const chg = close - open;
-    const chgPct = open > 0 ? (chg / open) * 100 : 0;
+    const hasValidOhlc = Number.isFinite(open) && Number.isFinite(close);
+    const chg = hasValidOhlc ? close - open : 0;
+    const chgPct = (hasValidOhlc && open !== 0) ? (chg / open) * 100 : 0;
     const isUp = chg >= 0;
     const sign = isUp ? '+' : '';
     const chgClass = isUp ? 'hud-up' : 'hud-down';
 
     const fmt = (v) => {
+      if (!Number.isFinite(v)) return '--';
       if (Math.abs(v) >= 1000) return v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       if (Math.abs(v) >= 1) return v.toFixed(2);
       if (Math.abs(v) >= 0.001) return v.toFixed(4);
@@ -179,6 +192,7 @@ class PriceChart {
     };
 
     const fmtVol = (v) => {
+      if (!Number.isFinite(v)) return '--';
       if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
       if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
       if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
@@ -193,7 +207,7 @@ class PriceChart {
       <span>L: <span class="hud-val">${fmt(low)}</span></span>
       <span>C: <span class="hud-val">${fmt(close)}</span></span>
       <span>VOL: <span class="hud-val">${fmtVol(vol)}</span></span>
-      <span class="${chgClass}">${sign}${fmt(chg)} (${sign}${chgPct.toFixed(2)}%)</span>
+      <span class="${chgClass}">${hasValidOhlc ? `${sign}${fmt(chg)} (${sign}${chgPct.toFixed(2)}%)` : '-- (--%)'}</span>
     `;
   }
 
@@ -819,4 +833,8 @@ class PriceChart {
 
     return { macd, signal, hist };
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.PriceChart = PriceChart;
 }

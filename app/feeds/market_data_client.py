@@ -130,11 +130,22 @@ class MarketDataClient:
         except RuntimeError:
             current_loop = None
 
-        if (
-            self._session is None
-            or self._session.closed
-            or (current_loop and getattr(self._session, "_loop", None) != current_loop)
-        ):
+        old_session = self._session
+        session_loop = getattr(old_session, "_loop", None) if old_session is not None else None
+        loop_mismatch = bool(old_session is not None and current_loop is not None and session_loop != current_loop)
+
+        if old_session is None or old_session.closed or loop_mismatch:
+            if old_session is not None and not old_session.closed:
+                try:
+                    if session_loop is not None and session_loop.is_running():
+                        session_loop.call_soon_threadsafe(lambda s=old_session: asyncio.ensure_future(s.close()))
+                    else:
+                        connector = getattr(old_session, "connector", None) or getattr(old_session, "_connector", None)
+                        if connector is not None and not connector.closed:
+                            connector._close()
+                except Exception:
+                    pass
+
             connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=True)
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -146,8 +157,16 @@ class MarketDataClient:
 
     async def close(self):
         if self._session and not self._session.closed:
-            await self._session.close()
-
+            try:
+                await self._session.close()
+            except Exception:
+                connector = getattr(self._session, "connector", None) or getattr(self._session, "_connector", None)
+                if connector is not None and not connector.closed:
+                    try:
+                        connector._close()
+                    except Exception:
+                        pass
+        self._session = None
     def _get_from_cache(self, key: str) -> Optional[Any]:
         now = time.time()
         if key in self._cache:
@@ -205,32 +224,39 @@ class MarketDataClient:
         if cached is not None:
             return cached
 
-        crumb = await self.get_yahoo_crumb()
         session = await self.get_session()
-        url = f"https://query2.finance.yahoo.com/v7/finance/quote?symbols={sym_str}"
-        if crumb:
-            url += f"&crumb={crumb}"
+        for attempt in range(2):
+            crumb = await self.get_yahoo_crumb()
+            url = f"https://query2.finance.yahoo.com/v7/finance/quote?symbols={sym_str}"
+            if crumb:
+                url += f"&crumb={crumb}"
 
-        try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as r:
-                if r.status == 200:
-                    data = await r.json()
-                    results = data.get("quoteResponse", {}).get("result", [])
-                    # Expand results to ensure original requested symbols are discoverable
-                    expanded_results = list(results)
-                    for item in results:
-                        item_sym = item.get("symbol")
-                        if item_sym in mapped_to_orig:
-                            for orig in mapped_to_orig[item_sym]:
-                                if orig != item_sym:
-                                    clone = dict(item)
-                                    clone["symbol"] = orig
-                                    clone["upstreamSymbol"] = item_sym
-                                    expanded_results.append(clone)
-                    self._set_cache(cache_key, expanded_results, ttl_seconds=15)
-                    return expanded_results
-        except Exception as e:
-            logger.warning("Error fetching quotes for %s: %s", sym_str, e)
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        results = data.get("quoteResponse", {}).get("result", [])
+                        # Expand results to ensure original requested symbols are discoverable
+                        expanded_results = list(results)
+                        for item in results:
+                            item_sym = item.get("symbol")
+                            if item_sym in mapped_to_orig:
+                                for orig in mapped_to_orig[item_sym]:
+                                    if orig != item_sym:
+                                        clone = dict(item)
+                                        clone["symbol"] = orig
+                                        clone["upstreamSymbol"] = item_sym
+                                        expanded_results.append(clone)
+                        self._set_cache(cache_key, expanded_results, ttl_seconds=15)
+                        return expanded_results
+                    if r.status in (401, 403) and attempt == 0:
+                        self._crumb = None
+                        self._crumb_time = 0.0
+                        continue
+                    break
+            except Exception as e:
+                logger.warning("Error fetching quotes for %s: %s", sym_str, e)
+                break
         return []
 
     async def get_quote_summary(self, symbol: str, modules: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -251,24 +277,31 @@ class MarketDataClient:
         if cached is not None:
             return cached
 
-        crumb = await self.get_yahoo_crumb()
         session = await self.get_session()
         mod_str = ",".join(modules)
-        url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{sym}?modules={mod_str}"
-        if crumb:
-            url += f"&crumb={crumb}"
+        for attempt in range(2):
+            crumb = await self.get_yahoo_crumb()
+            url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{sym}?modules={mod_str}"
+            if crumb:
+                url += f"&crumb={crumb}"
 
-        try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
-                if r.status == 200:
-                    data = await r.json()
-                    res_list = data.get("quoteSummary", {}).get("result")
-                    if res_list:
-                        result = res_list[0]
-                        self._set_cache(cache_key, result, ttl_seconds=300)
-                        return result
-        except Exception as e:
-            logger.warning("Error fetching quote summary for %s: %s", sym, e)
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        res_list = data.get("quoteSummary", {}).get("result")
+                        if res_list:
+                            result = res_list[0]
+                            self._set_cache(cache_key, result, ttl_seconds=300)
+                            return result
+                    if r.status in (401, 403) and attempt == 0:
+                        self._crumb = None
+                        self._crumb_time = 0.0
+                        continue
+                    break
+            except Exception as e:
+                logger.warning("Error fetching quote summary for %s: %s", sym, e)
+                break
         return {}
 
     async def get_peer_recommendations(self, symbol: str) -> List[str]:

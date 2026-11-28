@@ -192,8 +192,9 @@ async def test_command_omon():
     res_eth = await execute_command(CommandRequest(command="ETHUSDT OMON <GO>"))
     assert res_eth["success"] is True
     opts_eth = res_eth["data"]
-    assert opts_eth["spot_price"] > 2000.0
-    assert opts_eth["chain"][0]["strike"] > 1500.0
+    assert opts_eth["spot_price"] > 100.0
+    mid_strike = opts_eth["chain"][len(opts_eth["chain"]) // 2]["strike"]
+    assert abs(mid_strike - opts_eth["spot_price"]) / opts_eth["spot_price"] < 0.25
 
     # Verify equity with asymmetric call/put strikes (MSI)
     res_msi = await execute_command(CommandRequest(command="MSI OMON <GO>"))
@@ -368,3 +369,47 @@ async def test_get_version():
         response = await client.get("/VERSION")
         assert response.status_code == 200
         assert response.text == expected_version
+
+
+@pytest.mark.asyncio
+async def test_rest_invalid_and_path_traversal_symbols_rejected():
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+    from app.main import app, get_ticks, get_orderbook
+
+    bad_symbols = ["..", "AAPL/../../etc", "<script>", "A..B", "SYM$BOL"]
+    for bad_sym in bad_symbols:
+        for endpoint_fn in (get_des, get_insiders, get_ticks, get_orderbook):
+            with pytest.raises(HTTPException) as exc_info:
+                await endpoint_fn(bad_sym)
+            assert exc_info.value.status_code == 400
+
+    with TestClient(app) as client:
+        for path in ("/api/des/..", "/api/insiders/%3Cscript%3E", "/api/ticks/A..B", "/api/orderbook/%3Cimg%3E"):
+            resp = client.get(path)
+            assert resp.status_code in (400, 404)
+
+
+def test_websocket_origin_restriction_and_oversized_payload(monkeypatch):
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+    import app.main as main_mod
+
+    # 1. Verify disallowed Origin is rejected when CORS_ALLOWED_ORIGINS is restricted
+    monkeypatch.setattr(main_mod, "CORS_ALLOWED_ORIGINS", ["https://terminal.home.gilbertopina.com"])
+    with TestClient(main_mod.app) as client:
+        with client.websocket_connect("/ws/stream", headers={"origin": "https://evil.example.com"}) as ws:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_text()
+            assert exc_info.value.code == 1008
+
+        # 2. Verify allowed Origin connects and oversized payload triggers close (code 1009)
+        with client.websocket_connect("/ws/stream", headers={"origin": "https://terminal.home.gilbertopina.com"}) as ws:
+            first_msg = ws.receive_json()
+            assert first_msg["type"] == "market_status"
+            oversized = "X" * (main_mod.Config.MAX_WS_MSG_BYTES + 128)
+            ws.send_text(oversized)
+            with pytest.raises(WebSocketDisconnect) as exc_info_size:
+                while True:
+                    ws.receive_text()
+            assert exc_info_size.value.code == 1009

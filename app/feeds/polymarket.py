@@ -321,11 +321,7 @@ class PolymarketFeed:
             "timestamp": time.time(),
         }
 
-    async def get_markets_async(self, query: Optional[str] = None) -> Dict[str, Any]:
-        now = time.time()
-        if self._cache and (now - self._cache_ts) < self._cache_ttl:
-            return self._build_response(self._cache["markets"], self._cache["source"], query=query)
-
+    async def _fetch_live_markets_with_session(self, session: aiohttp.ClientSession) -> Optional[List[Dict[str, Any]]]:
         params = {
             "active": "true",
             "closed": "false",
@@ -337,31 +333,40 @@ class PolymarketFeed:
             "User-Agent": "PD3board-Terminal/1.0",
             "Accept": "application/json",
         }
+        async with session.get(
+            self.GAMMA_MARKETS_URL,
+            params=params,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=6.0),
+        ) as resp:
+            if resp.status == 200:
+                raw_list = await resp.json()
+                if isinstance(raw_list, list) and len(raw_list) > 0:
+                    normalized: List[Dict[str, Any]] = []
+                    for item in raw_list:
+                        if isinstance(item, dict):
+                            row = self._normalize_market_row(item)
+                            if row and row["volume_24h"] >= 0:
+                                normalized.append(row)
+                    if normalized:
+                        return normalized
+        return None
+
+    async def get_markets_async(self, query: Optional[str] = None) -> Dict[str, Any]:
+        now = time.time()
+        if self._cache and (now - self._cache_ts) < self._cache_ttl:
+            return self._build_response(self._cache["markets"], self._cache["source"], query=query)
 
         try:
             session = await market_data_client.get_session()
-            async with session.get(
-                self.GAMMA_MARKETS_URL,
-                params=params,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=6.0),
-            ) as resp:
-                if resp.status == 200:
-                    raw_list = await resp.json()
-                    if isinstance(raw_list, list) and len(raw_list) > 0:
-                        normalized: List[Dict[str, Any]] = []
-                        for item in raw_list:
-                            if isinstance(item, dict):
-                                row = self._normalize_market_row(item)
-                                if row and row["volume_24h"] >= 0:
-                                    normalized.append(row)
-                        if normalized:
-                            self._cache = {
-                                "markets": normalized,
-                                "source": "POLYMARKET GAMMA + CLOB LIVE API",
-                            }
-                            self._cache_ts = now
-                            return self._build_response(normalized, "POLYMARKET GAMMA + CLOB LIVE API", query=query)
+            normalized = await self._fetch_live_markets_with_session(session)
+            if normalized:
+                self._cache = {
+                    "markets": normalized,
+                    "source": "POLYMARKET GAMMA + CLOB LIVE API",
+                }
+                self._cache_ts = now
+                return self._build_response(normalized, "POLYMARKET GAMMA + CLOB LIVE API", query=query)
         except Exception as e:
             logger.debug(f"Polymarket live API fallback triggered: {e}")
 
@@ -373,6 +378,10 @@ class PolymarketFeed:
         )
 
     def get_markets(self, query: Optional[str] = None) -> Dict[str, Any]:
+        now = time.time()
+        if self._cache and (now - self._cache_ts) < self._cache_ttl:
+            return self._build_response(self._cache["markets"], self._cache["source"], query=query)
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -386,4 +395,25 @@ class PolymarketFeed:
                 "POLYMARKET INSTITUTIONAL SNAPSHOT",
                 query=query,
             )
-        return asyncio.run(self.get_markets_async(query=query))
+
+        async def _sync_fetch() -> Optional[List[Dict[str, Any]]]:
+            async with aiohttp.ClientSession() as local_session:
+                return await self._fetch_live_markets_with_session(local_session)
+
+        try:
+            normalized = asyncio.run(_sync_fetch())
+            if normalized:
+                self._cache = {
+                    "markets": normalized,
+                    "source": "POLYMARKET GAMMA + CLOB LIVE API",
+                }
+                self._cache_ts = now
+                return self._build_response(normalized, "POLYMARKET GAMMA + CLOB LIVE API", query=query)
+        except Exception as e:
+            logger.debug(f"Polymarket synchronous live API fallback triggered: {e}")
+
+        return self._build_response(
+            list(FALLBACK_POLYMARKET_MARKETS),
+            "POLYMARKET INSTITUTIONAL SNAPSHOT",
+            query=query,
+        )

@@ -7,9 +7,11 @@ exceptions due to undefined or missing upstream metrics while preserving
 all real-time data returned by market data feeds.
 """
 
+import logging
 from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field
 
+logger = logging.getLogger("pd3board.contracts")
 
 class DesContract(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -238,14 +240,39 @@ class MapsContract(BaseModel):
     sectors: List[Dict[str, Any]] = Field(default_factory=list)
 
 
+class InsiderTransactionItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    date: str = "N/A"
+    insider: str = "Insider"
+    title: str = "Officer/Director"
+    type: str = "Unknown"
+    is_open_market: bool = False
+    shares: int = 0
+    price: float = 0.0
+    value: int = 0
+    shares_owned: Optional[int] = None
+
+
 class InsdContract(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     symbol: str = "N/A"
     sentiment: str = "NEUTRAL"
     net_shares_flow: int = 0
-    period: str = "LTM"
+    period: str = "Yahoo Finance (SEC Form 4)"
     transactions: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class InstitutionalHolderItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    institution: str = "Institutional Holder"
+    shares: int = 0
+    pct_out: float = 0.0
+    value: int = 0
+    change_shares: Optional[int] = None
+    filing_date: str = "N/A"
 
 
 class HdsContract(BaseModel):
@@ -254,9 +281,12 @@ class HdsContract(BaseModel):
     symbol: str = "N/A"
     top_holders_ownership_pct: float = 0.0
     top_holders_count: int = 0
-    source: str = "SEC EDGAR Form 13F"
+    source: str = "Yahoo Finance (SEC Form 13F)"
     holders: List[Dict[str, Any]] = Field(default_factory=list)
 
+
+InsiderHoldingsContract = InsdContract
+InstitutionalHoldersContract = HdsContract
 
 class AiResearchContract(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -331,27 +361,30 @@ def normalize_contract_payload(fn: str, raw_data: Any, symbol: str = "") -> Dict
     model_cls = CONTRACT_REGISTRY.get(fn_upper)
     if not model_cls:
         if isinstance(raw_data, dict):
-            return raw_data
+            return dict(raw_data)
         return {}
 
-    # If raw_data is a list or empty, wrap appropriately
+    # If raw_data is a list or empty, wrap appropriately (copying so caller/cache is never mutated)
     if isinstance(raw_data, list):
+        copied_list = [dict(x) if isinstance(x, dict) else x for x in raw_data]
         if fn_upper == "ECO":
-            raw_data = {"events": raw_data}
+            raw_data = {"events": copied_list}
         elif fn_upper == "WCRS":
-            raw_data = {"currencies": raw_data}
+            raw_data = {"currencies": copied_list}
         elif fn_upper == "FDM":
-            raw_data = {"commodities": raw_data}
+            raw_data = {"commodities": copied_list}
         elif fn_upper in ("POLY", "PRED", "PM"):
-            raw_data = {"markets": raw_data}
+            raw_data = {"markets": copied_list}
         else:
-            raw_data = {"items": raw_data}
-    if not isinstance(raw_data, dict):
+            raw_data = {"items": copied_list}
+    elif isinstance(raw_data, dict):
+        raw_data = dict(raw_data)
+    else:
         raw_data = {}
 
     target_sym = str(symbol or raw_data.get("symbol") or "N/A").upper()
 
-    # Pre-populate / mirror dual-representation keys
+    # Pre-populate / mirror dual-representation keys on copied structures
     if fn_upper == "DES":
         if "div_yield" in raw_data and "dividend_yield" not in raw_data:
             raw_data["dividend_yield"] = raw_data["div_yield"]
@@ -376,13 +409,10 @@ def normalize_contract_payload(fn: str, raw_data: Any, symbol: str = "") -> Dict
             raw_data["expiration"] = raw_data["expiry"]
         elif "expiration" in raw_data and "expiry" not in raw_data:
             raw_data["expiry"] = raw_data["expiration"]
-        if "chain" in raw_data and "strikes" not in raw_data:
-            raw_data["strikes"] = raw_data["chain"]
-        elif "strikes" in raw_data and "chain" not in raw_data:
-            raw_data["chain"] = raw_data["strikes"]
-        chain_rows = raw_data.get("chain", [])
+        source_rows = raw_data.get("chain") if "chain" in raw_data else raw_data.get("strikes", [])
         max_pain_val = raw_data.get("max_pain_strike")
-        if isinstance(chain_rows, list):
+        if isinstance(source_rows, list):
+            chain_rows = [dict(r) if isinstance(r, dict) else r for r in source_rows]
             for row in chain_rows:
                 if isinstance(row, dict):
                     if "iv" in row and "call_iv" not in row:
@@ -401,6 +431,8 @@ def normalize_contract_payload(fn: str, raw_data: Any, symbol: str = "") -> Dict
                         row["put_vol"] = row["put_volume"]
                     if max_pain_val is not None and "is_max_pain" not in row:
                         row["is_max_pain"] = (row.get("strike") == max_pain_val)
+            raw_data["chain"] = chain_rows
+            raw_data["strikes"] = chain_rows
             if not raw_data.get("atm_iv") and chain_rows:
                 atm_row = next((r for r in chain_rows if isinstance(r, dict) and r.get("is_atm")), chain_rows[len(chain_rows) // 2])
                 if isinstance(atm_row, dict) and atm_row.get("call_iv"):
@@ -413,17 +445,48 @@ def normalize_contract_payload(fn: str, raw_data: Any, symbol: str = "") -> Dict
         if "analyst" not in raw_data:
             raw_data["analyst"] = "Autonomous Equity Research"
     elif fn_upper == "ECO":
-        events = raw_data.get("events", [])
-        for e in events:
-            if isinstance(e, dict):
-                if "indicator" in e and "event" not in e:
-                    e["event"] = e["indicator"]
-                elif "event" in e and "indicator" not in e:
-                    e["indicator"] = e["event"]
-                if "impact" in e and "importance" not in e:
-                    e["importance"] = e["impact"]
-                elif "importance" in e and "impact" not in e:
-                    e["impact"] = e["importance"]
+        source_events = raw_data.get("events", [])
+        if isinstance(source_events, list):
+            events = [dict(e) if isinstance(e, dict) else e for e in source_events]
+            for e in events:
+                if isinstance(e, dict):
+                    if "indicator" in e and "event" not in e:
+                        e["event"] = e["indicator"]
+                    elif "event" in e and "indicator" not in e:
+                        e["indicator"] = e["event"]
+                    if "impact" in e and "importance" not in e:
+                        e["importance"] = e["impact"]
+                    elif "importance" in e and "impact" not in e:
+                        e["impact"] = e["importance"]
+            raw_data["events"] = events
+    elif fn_upper == "INSD":
+        txs = raw_data.get("transactions")
+        if isinstance(txs, list):
+            copied_txs = []
+            for tx in txs:
+                if isinstance(tx, dict):
+                    tx_copy = dict(tx)
+                    if "is_open_market" not in tx_copy:
+                        tx_copy["is_open_market"] = tx_copy.get("type") in ("Purchase (P)", "Sale (S)")
+                    if "shares_owned" not in tx_copy:
+                        tx_copy["shares_owned"] = None
+                    copied_txs.append(tx_copy)
+                else:
+                    copied_txs.append(tx)
+            raw_data["transactions"] = copied_txs
+    elif fn_upper == "HDS":
+        hlds = raw_data.get("holders")
+        if isinstance(hlds, list):
+            copied_hlds = []
+            for h in hlds:
+                if isinstance(h, dict):
+                    h_copy = dict(h)
+                    if "change_shares" not in h_copy:
+                        h_copy["change_shares"] = None
+                    copied_hlds.append(h_copy)
+                else:
+                    copied_hlds.append(h)
+            raw_data["holders"] = copied_hlds
 
     # Start with default contract values, then update with raw_data to preserve all real metrics
     default_dict = model_cls().model_dump()
@@ -439,5 +502,6 @@ def normalize_contract_payload(fn: str, raw_data: Any, symbol: str = "") -> Dict
     try:
         validated = model_cls.model_validate(merged)
         return validated.model_dump()
-    except Exception:
+    except Exception as exc:
+        logger.warning(f"Contract validation warning for {fn_upper} ({target_sym}): {exc}")
         return merged
