@@ -48,9 +48,9 @@ def _read_app_version() -> str:
     ver_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), "VERSION")
     try:
         with open(ver_file, "r", encoding="utf-8") as f:
-            return f.read().strip() or "1.2.1"
+            return f.read().strip() or "1.2.2"
     except Exception:
-        return "1.2.1"
+        return "1.2.2"
 
 APP_VERSION = _read_app_version()
 app = FastAPI(title="PD3board Financial Workstation", version=APP_VERSION, lifespan=lifespan)
