@@ -361,7 +361,7 @@ async def test_get_version():
     # Direct function test
     ver_res = await get_version()
     assert ver_res == expected_version
-    assert ver_res == "1.2.1"
+    assert ver_res == "1.2.2"
     assert APP_VERSION == expected_version
     # HTTP client endpoint test
     transport = ASGITransport(app=app)

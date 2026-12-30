@@ -98,7 +98,7 @@ class YieldCurveFeed:
                         return res_dict
 
                     latest_props = parse_entry(latest_entry)
-                    prev_props = parse_entry(prev_entry) if prev_entry else {}
+                    prev_props = parse_entry(prev_entry) if prev_entry is not None else {}
                     if not latest_props:
                         continue
 
