@@ -61,3 +61,46 @@ def test_thread_safe_orderbook_and_tick_buffer():
 
     assert errors == [], f"Thread-safety errors encountered: {errors}"
 
+
+def test_orderbook_unsorted_max_depth_zero_negative_filter_and_stale_update_id():
+    ob = OrderBook("ETHUSDT", max_depth=3)
+
+    # Unsorted input with > max_depth levels plus zero and negative sizes
+    raw_bids = [
+        [2500.0, 1.0],
+        [2550.0, 2.0],
+        [2700.0, 0.0],    # zero size -> must be filtered out
+        [2800.0, -1.5],   # negative size -> must be filtered out
+        [2510.0, 1.5],
+        [2600.0, 0.5],    # true best bid
+        [2580.0, 1.2],
+    ]
+    raw_asks = [
+        [2650.0, 1.0],
+        [2640.0, 2.0],
+        [2590.0, 0.0],    # zero size -> must be filtered out
+        [2585.0, -3.0],   # negative size -> must be filtered out
+        [2610.0, 0.75],   # true best ask
+        [2630.0, 1.5],
+        [2620.0, 1.25],
+    ]
+
+    ob.update_levels(raw_bids, raw_asks, update_id=200)
+    snap = ob.get_snapshot()
+
+    assert snap["update_id"] == 200
+    assert len(snap["bids"]) == 3
+    assert len(snap["asks"]) == 3
+    assert [b["price"] for b in snap["bids"]] == [2600.0, 2580.0, 2550.0]
+    assert [a["price"] for a in snap["asks"]] == [2610.0, 2620.0, 2630.0]
+    assert snap["best_bid"] == 2600.0
+    assert snap["best_ask"] == 2610.0
+    assert snap["spread"] == 10.0
+
+    # Stale update_id < last_update_id must be ignored completely
+    ob.update_levels([[2000.0, 5.0]], [[3000.0, 5.0]], update_id=199)
+    snap_after_stale = ob.get_snapshot()
+    assert snap_after_stale["update_id"] == 200
+    assert snap_after_stale["best_bid"] == 2600.0
+    assert snap_after_stale["best_ask"] == 2610.0
+

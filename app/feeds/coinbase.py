@@ -40,6 +40,8 @@ class CoinbaseFeed:
             "SOL-USD": 98.00
         }
         self._last_depth_ts: Dict[str, float] = {}
+        self.synthetic_depth: bool = True
+        self.last_depth_snapshot: Dict[str, Dict[str, Any]] = {}
 
     async def fetch_historical_candles(self, product_id: str = "BTC-USD", granularity: int = 60) -> List[Dict[str, Any]]:
         """
@@ -126,18 +128,31 @@ class CoinbaseFeed:
                                     now = time.time()
                                     if now - self._last_depth_ts.get(sym, 0.0) >= 0.25:
                                         self._last_depth_ts[sym] = now
-                                        tick_step = 0.50 if price >= 10000 else (0.10 if price >= 1000 else 0.01)
-                                        bids = [
-                                            [round(price - (i * tick_step) - (tick_step / 2), 2), round(random.uniform(0.1, 4.0), 3)]
-                                            for i in range(1, 21)
-                                        ]
-                                        asks = [
-                                            [round(price + (i * tick_step) + (tick_step / 2), 2), round(random.uniform(0.1, 4.0), 3)]
-                                            for i in range(1, 21)
-                                        ]
-                                        await self.on_depth(sym, bids, asks, int(now * 1000))
+                                        depth_pkt = self.build_synthetic_depth(sym, price, now)
+                                        self.last_depth_snapshot[sym] = depth_pkt
+                                        await self.on_depth(sym, depth_pkt["bids"], depth_pkt["asks"], depth_pkt["update_id"])
 
             except Exception as e:
                 logger.warning(f"Coinbase WebSocket error: {e}. Reconnecting in {backoff}s...")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30)
+
+    def build_synthetic_depth(self, symbol: str, price: float, ts: Optional[float] = None) -> Dict[str, Any]:
+        """Constructs a 20-level synthetic orderbook depth snapshot tagged with synthetic=True."""
+        now = ts if ts is not None else time.time()
+        tick_step = 0.50 if price >= 10000 else (0.10 if price >= 1000 else 0.01)
+        bids = [
+            [round(price - (i * tick_step) - (tick_step / 2), 2), round(random.uniform(0.1, 4.0), 3)]
+            for i in range(1, 21)
+        ]
+        asks = [
+            [round(price + (i * tick_step) + (tick_step / 2), 2), round(random.uniform(0.1, 4.0), 3)]
+            for i in range(1, 21)
+        ]
+        return {
+            "symbol": symbol,
+            "bids": bids,
+            "asks": asks,
+            "update_id": int(now * 1000),
+            "synthetic": True,
+        }

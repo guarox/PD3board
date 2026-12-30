@@ -10,7 +10,7 @@ class OrderBookUI {
 
   update(depthData) {
     if (!this.container || !depthData) return;
-    const { bids, asks, best_bid, best_ask, spread, spread_bps, symbol } = depthData;
+    const { bids, asks, best_bid, best_ask, spread, spread_bps } = depthData;
 
     let maxTotal = 1.0;
     const topBids = (bids || []).slice(0, this.maxLevels);

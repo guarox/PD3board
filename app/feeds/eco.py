@@ -100,7 +100,7 @@ class EcoFeed:
 
     async def get_events_async(self) -> List[Dict[str, Any]]:
         live_events = await market_data_client.get_economic_calendar()
-        if live_events and len(live_events) >= 5:
+        if live_events:
             self.events = live_events
         return self.events
 

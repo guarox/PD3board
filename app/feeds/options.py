@@ -195,9 +195,9 @@ class OptionsFeed:
             t = dte / 365.0
             r = 0.0525
 
-            calls = {c["strike"]: c for c in opt.get("calls", []) if "strike" in c}
-            puts = {p["strike"]: p for p in opt.get("puts", []) if "strike" in p}
-            all_strikes = sorted(list(set(calls.keys()) | set(puts.keys())))
+            calls = {c["strike"]: c for c in opt.get("calls", []) if "strike" in c and float(c["strike"] or 0) > 0}
+            puts = {p["strike"]: p for p in opt.get("puts", []) if "strike" in p and float(p["strike"] or 0) > 0}
+            all_strikes = sorted(s for s in (set(calls.keys()) | set(puts.keys())) if s > 0)
 
             if all_strikes:
                 curr_spot = float(spot_price) if spot_price and spot_price > 0 else 0.0
@@ -221,28 +221,35 @@ class OptionsFeed:
                 total_put_vol = 0
 
                 for strike in selected_strikes:
+                    if strike <= 0:
+                        continue
                     c = calls.get(strike, {})
                     p = puts.get(strike, {})
 
                     c_iv_raw = float(c.get("impliedVolatility") or 0.0)
                     p_iv_raw = float(p.get("impliedVolatility") or 0.0)
-                    iv = float(c.get("impliedVolatility") or p.get("impliedVolatility") or 0.25)
-                    iv = max(0.05, min(2.0, iv))
-                    c_iv = max(0.05, min(2.0, c_iv_raw if c_iv_raw > 0 else iv))
-                    p_iv = max(0.05, min(2.0, p_iv_raw if p_iv_raw > 0 else iv))
+                    c_iv = max(0.05, min(2.0, c_iv_raw if c_iv_raw > 0 else 0.25))
+                    p_iv = max(0.05, min(2.0, p_iv_raw if p_iv_raw > 0 else 0.25))
+                    iv = c_iv if c_iv_raw > 0 else (p_iv if p_iv_raw > 0 else 0.25)
 
-                    d1 = (math.log(curr_spot / strike) + (r + 0.5 * iv ** 2) * t) / (iv * math.sqrt(t))
-                    d2 = d1 - iv * math.sqrt(t)
+                    sqrt_t = math.sqrt(t)
+                    d1_c = (math.log(curr_spot / strike) + (r + 0.5 * c_iv ** 2) * t) / (c_iv * sqrt_t)
+                    d2_c = d1_c - c_iv * sqrt_t
+                    call_delta = cls._norm_cdf(d1_c)
+                    call_gamma = cls._norm_pdf(d1_c) / (curr_spot * c_iv * sqrt_t)
+                    call_vega = (curr_spot * cls._norm_pdf(d1_c) * sqrt_t) / 100.0
+                    call_theta_term1 = -(curr_spot * cls._norm_pdf(d1_c) * c_iv) / (2.0 * sqrt_t)
+                    call_theta_term2 = -r * strike * math.exp(-r * t) * cls._norm_cdf(d2_c)
+                    call_theta = (call_theta_term1 + call_theta_term2) / 365.0
 
-                    call_delta = cls._norm_cdf(d1)
-                    put_delta = call_delta - 1.0
-                    gamma = cls._norm_pdf(d1) / (curr_spot * iv * math.sqrt(t))
-                    vega = (curr_spot * cls._norm_pdf(d1) * math.sqrt(t)) / 100.0
-                    theta_term1 = -(curr_spot * cls._norm_pdf(d1) * iv) / (2.0 * math.sqrt(t))
-                    theta_term2 = -r * strike * math.exp(-r * t) * cls._norm_cdf(d2)
-                    call_theta = (theta_term1 + theta_term2) / 365.0
-                    put_theta = (theta_term1 + r * strike * math.exp(-r * t) * cls._norm_cdf(-d2)) / 365.0
-
+                    d1_p = (math.log(curr_spot / strike) + (r + 0.5 * p_iv ** 2) * t) / (p_iv * sqrt_t)
+                    d2_p = d1_p - p_iv * sqrt_t
+                    put_delta = cls._norm_cdf(d1_p) - 1.0
+                    put_gamma = cls._norm_pdf(d1_p) / (curr_spot * p_iv * sqrt_t)
+                    put_vega = (curr_spot * cls._norm_pdf(d1_p) * sqrt_t) / 100.0
+                    put_theta_term1 = -(curr_spot * cls._norm_pdf(d1_p) * p_iv) / (2.0 * sqrt_t)
+                    put_theta_term2 = r * strike * math.exp(-r * t) * cls._norm_cdf(-d2_p)
+                    put_theta = (put_theta_term1 + put_theta_term2) / 365.0
                     c_oi = int(c.get("openInterest", 0) or 0)
                     p_oi = int(p.get("openInterest", 0) or 0)
                     c_vol = int(c.get("volume", 0) or 0)
@@ -268,9 +275,9 @@ class OptionsFeed:
                         "call_volume": c_vol,
                         "call_oi": c_oi,
                         "call_delta": round(call_delta, 3),
-                        "call_gamma": round(gamma, 4),
+                        "call_gamma": round(call_gamma, 4),
                         "call_theta": round(call_theta, 3),
-                        "call_vega": round(vega, 3),
+                        "call_vega": round(call_vega, 3),
                         "put_iv": round(p_iv, 4),
                         "put_bid": float(p.get("bid", 0.0) or 0.0),
                         "put_ask": float(p.get("ask", 0.0) or 0.0),
@@ -279,9 +286,9 @@ class OptionsFeed:
                         "put_volume": p_vol,
                         "put_oi": p_oi,
                         "put_delta": round(put_delta, 3),
-                        "put_gamma": round(gamma, 4),
+                        "put_gamma": round(put_gamma, 4),
                         "put_theta": round(put_theta, 3),
-                        "put_vega": round(vega, 3),
+                        "put_vega": round(put_vega, 3),
                     })
 
                 pain_values = []

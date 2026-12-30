@@ -42,18 +42,19 @@ class YieldCurveFeed:
     def __init__(self):
         # Default baseline yields (used on cold starts and offline tests)
         self.tenors: List[Dict[str, Any]] = [
-            {"tenor": "1M", "yield": 3.96, "change": +0.03},
-            {"tenor": "3M", "yield": 4.14, "change": +0.03},
-            {"tenor": "6M", "yield": 4.22, "change": +0.05},
-            {"tenor": "1Y", "yield": 4.45, "change": +0.06},
-            {"tenor": "2Y", "yield": 4.74, "change": +0.07},
-            {"tenor": "3Y", "yield": 4.82, "change": +0.06},
-            {"tenor": "5Y", "yield": 4.86, "change": +0.03},
-            {"tenor": "7Y", "yield": 4.94, "change": +0.03},
-            {"tenor": "10Y", "yield": 5.01, "change": +0.01},
-            {"tenor": "20Y", "yield": 5.39, "change": -0.01},
-            {"tenor": "30Y", "yield": 5.35, "change": -0.01},
+            {"tenor": "1M", "yield": 3.96, "change": +0.03, "is_fallback": True},
+            {"tenor": "3M", "yield": 4.14, "change": +0.03, "is_fallback": True},
+            {"tenor": "6M", "yield": 4.22, "change": +0.05, "is_fallback": True},
+            {"tenor": "1Y", "yield": 4.45, "change": +0.06, "is_fallback": True},
+            {"tenor": "2Y", "yield": 4.74, "change": +0.07, "is_fallback": True},
+            {"tenor": "3Y", "yield": 4.82, "change": +0.06, "is_fallback": True},
+            {"tenor": "5Y", "yield": 4.86, "change": +0.03, "is_fallback": True},
+            {"tenor": "7Y", "yield": 4.94, "change": +0.03, "is_fallback": True},
+            {"tenor": "10Y", "yield": 5.01, "change": +0.01, "is_fallback": True},
+            {"tenor": "20Y", "yield": 5.39, "change": -0.01, "is_fallback": True},
+            {"tenor": "30Y", "yield": 5.35, "change": -0.01, "is_fallback": True},
         ]
+        self.is_fallback: bool = True
         self.last_fetch: float = 0.0
         self.cache_ttl: float = 60.0  # 1 minute cache
         self.as_of_date: str = "LIVE"
@@ -118,7 +119,7 @@ class YieldCurveFeed:
                     if len(tenors_out) >= 7:
                         return tenors_out
             except Exception as e:
-                logger.debug(f"Failed to fetch Treasury yield curve for {m}: {e}")
+                logger.warning("Failed to fetch Treasury yield curve for %s: %s", m, e)
                 continue
 
         return None
@@ -142,8 +143,8 @@ class YieldCurveFeed:
                     if live_p is not None:
                         t["yield"] = round(float(live_p), 2)
                         t["change"] = round(float(live_p) - float(prev_p), 2)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Failed to enrich intraday Treasury yield for %s (%s): %s", tenor_code, ticker, e)
         return tenors
 
     def refresh_curve_sync(self):
@@ -155,8 +156,9 @@ class YieldCurveFeed:
             live_tenors = self.fetch_live_treasury_curve()
             if live_tenors:
                 self.tenors = self.enrich_with_intraday_ticks(live_tenors)
+                self.is_fallback = False
         except Exception as e:
-            logger.debug(f"Failed to refresh curve sync: {e}")
+            logger.warning("Failed to refresh curve sync: %s", e)
 
     def _build_curve_response(self) -> Dict[str, Any]:
         y2 = next((t["yield"] for t in self.tenors if t["tenor"] == "2Y"), 4.74)
@@ -166,6 +168,7 @@ class YieldCurveFeed:
         return {
             "curve_name": "US TREASURY BENCHMARK YIELD CURVE",
             "as_of_date": self.as_of_date,
+            "is_fallback": self.is_fallback,
             "tenors": self.tenors,
             "y2": y2,
             "y10": y10,
@@ -185,7 +188,7 @@ class YieldCurveFeed:
                 try:
                     self.refresh_curve_sync()
                 except Exception as e:
-                    logger.debug(f"Error during curve refresh: {e}")
+                    logger.warning("Error during curve refresh: %s", e)
 
         return self._build_curve_response()
 
@@ -198,16 +201,21 @@ class YieldCurveFeed:
                 if treasury_data:
                     tenor_change_map = {t["tenor"]: t.get("change", 0.0) for t in self.tenors}
                     updated_tenors = []
+                    is_benchmark_fallback = all(t.get("date") == "BENCHMARK" for t in treasury_data)
                     for t in treasury_data:
                         tenor_code = t["tenor"]
                         y_val = t["yield"]
                         chg = tenor_change_map.get(tenor_code, 0.0)
-                        updated_tenors.append({"tenor": tenor_code, "yield": y_val, "change": chg})
+                        tenor_item: Dict[str, Any] = {"tenor": tenor_code, "yield": y_val, "change": chg}
+                        if is_benchmark_fallback or t.get("is_fallback"):
+                            tenor_item["is_fallback"] = True
+                        updated_tenors.append(tenor_item)
                     if updated_tenors:
                         self.tenors = updated_tenors
+                        self.is_fallback = is_benchmark_fallback
                         self.as_of_date = datetime.date.today().isoformat()
             except Exception as e:
-                logger.debug(f"Async curve refresh error: {e}")
+                logger.warning("Async curve refresh error: %s", e)
         return self._build_curve_response()
 
     async def refresh_curve(self) -> Dict[str, Any]:

@@ -72,3 +72,48 @@ def test_valid_special_symbol_formats():
         assert res["valid"] is True
         assert res["ticker"] == sym
 
+
+def test_reject_path_traversal_and_slash_tickers():
+    from app.engine.command_parser import is_valid_ticker
+
+    for bad_sym in ["../AAPL", "A/B", "..", "AAPL/..", "./BTC"]:
+        assert is_valid_ticker(bad_sym) is False, f"Expected is_valid_ticker to reject {bad_sym}"
+        res = CommandParser.parse(f"{bad_sym} GP <GO>")
+        assert res["valid"] is False, f"Expected CommandParser.parse to reject {bad_sym}"
+
+def test_parse_prefix_collision_commands():
+    # Tickers that collide with function names (AI, PM, EE) when used in prefix syntax
+    res_ai = CommandParser.parse("DES AI <GO>")
+    assert res_ai["valid"] is True
+    assert res_ai["ticker"] == "AI"
+    assert res_ai["function"] == "DES"
+    assert res_ai["sector"] == "EQUITY"
+
+    res_pm = CommandParser.parse("FA PM <GO>")
+    assert res_pm["valid"] is True
+    assert res_pm["ticker"] == "PM"
+    assert res_pm["function"] == "FA"
+    assert res_pm["sector"] == "EQUITY"
+
+    res_ee = CommandParser.parse("DES EE <GO>")
+    assert res_ee["valid"] is True
+    assert res_ee["ticker"] == "EE"
+    assert res_ee["function"] == "DES"
+    assert res_ee["sector"] == "EQUITY"
+
+def test_sector_inference_equities_vs_govt_and_crypto():
+    for eq_sym in ["SOLV", "SOLO", "USDP", "USHY", "USFD", "SOLAR"]:
+        res = CommandParser.parse(f"{eq_sym} GP <GO>")
+        assert res["valid"] is True
+        assert res["ticker"] == eq_sym
+        assert res["sector"] == "EQUITY", f"Expected {eq_sym} to infer EQUITY, got {res['sector']}"
+
+    res_govt = CommandParser.parse("US10Y GP <GO>")
+    assert res_govt["valid"] is True
+    assert res_govt["ticker"] == "US10Y"
+    assert res_govt["sector"] == "GOVT"
+
+    res_crypto = CommandParser.parse("BTC-USD GP <GO>")
+    assert res_crypto["valid"] is True
+    assert res_crypto["ticker"] == "BTC-USD"
+    assert res_crypto["sector"] == "CRNCY"

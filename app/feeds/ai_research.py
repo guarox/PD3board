@@ -314,16 +314,29 @@ class AIResearchFeed:
             profile = summary.get("summaryProfile", {})
             q = quotes[0] if quotes else {}
 
-            curr_spot = float(q.get("regularMarketPrice", fin.get("currentPrice", {}).get("raw", spot_price or 100.0)))
-            target_mean = float(fin.get("targetMeanPrice", {}).get("raw", curr_spot * 1.15))
+            raw_spot = q.get("regularMarketPrice")
+            if raw_spot is None:
+                raw_spot = fin.get("currentPrice", {}).get("raw") if isinstance(fin.get("currentPrice"), dict) else fin.get("currentPrice")
+            if raw_spot is None or float(raw_spot) <= 0:
+                raw_spot = spot_price if (spot_price is not None and spot_price > 0) else cls.DEFAULT_PRICES.get(symbol, 100.0)
+            curr_spot = float(raw_spot)
+
+            raw_target = fin.get("targetMeanPrice", {}).get("raw") if isinstance(fin.get("targetMeanPrice"), dict) else fin.get("targetMeanPrice")
+            target_mean = float(raw_target) if (raw_target is not None and float(raw_target) > 0) else curr_spot * 1.15
             upside = round(((target_mean - curr_spot) / curr_spot) * 100, 2) if curr_spot > 0 else 0.0
 
-            fwd_pe = stats.get("forwardPE", {}).get("raw", 21.0)
-            peg = stats.get("pegRatio", {}).get("raw", 1.2)
-            fcf_raw = fin.get("freeCashflow", {}).get("raw", 0)
-            mkt_cap = q.get("marketCap", 1)
-            fcf_yield = round((fcf_raw / mkt_cap) * 100, 2) if mkt_cap > 0 else 3.5
-
+            fwd_pe = stats.get("forwardPE", {}).get("raw") if isinstance(stats.get("forwardPE"), dict) else stats.get("forwardPE")
+            if fwd_pe is None:
+                fwd_pe = 21.0
+            peg = stats.get("pegRatio", {}).get("raw") if isinstance(stats.get("pegRatio"), dict) else stats.get("pegRatio")
+            if peg is None:
+                peg = 1.2
+            fcf_raw = fin.get("freeCashflow", {}).get("raw") if isinstance(fin.get("freeCashflow"), dict) else fin.get("freeCashflow")
+            mkt_cap = q.get("marketCap")
+            if mkt_cap is not None and float(mkt_cap) > 0 and fcf_raw is not None:
+                fcf_yield = round((float(fcf_raw) / float(mkt_cap)) * 100, 2)
+            else:
+                fcf_yield = 3.5
             rec = (fin.get("recommendationKey") or "OUTPERFORM").replace("_", " ").upper()
             comp_name = q.get("longName", q.get("shortName", f"{symbol} Corporation"))
             sector = profile.get("sector", "Diversified")

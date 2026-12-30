@@ -23,20 +23,37 @@ class OrderBook:
 
     def update_levels(self, raw_bids: List[List[Any]], raw_asks: List[List[Any]], update_id: int = 0):
         with self._lock:
-            self.last_update_id = update_id
+            if update_id and self.last_update_id and update_id < self.last_update_id:
+                return
+            if update_id:
+                self.last_update_id = update_id
 
-            # Convert and sort bids (highest price first)
-            bids = [OrderLevel(price=float(p), size=float(s)) for p, s in raw_bids[:self.max_depth]]
-            bids.sort(key=lambda x: x.price, reverse=True)
+            # Convert, filter out non-positive levels, sort all bids descending, then slice
+            valid_bids: List[OrderLevel] = []
+            for item in raw_bids:
+                if len(item) < 2:
+                    continue
+                p, s = float(item[0]), float(item[1])
+                if p > 0 and s > 0:
+                    valid_bids.append(OrderLevel(price=p, size=s))
+            valid_bids.sort(key=lambda x: x.price, reverse=True)
+            bids = valid_bids[:self.max_depth]
             running_total = 0.0
             for b in bids:
                 running_total += b.size
                 b.total = round(running_total, 4)
             self.bids = bids
 
-            # Convert and sort asks (lowest price first)
-            asks = [OrderLevel(price=float(p), size=float(s)) for p, s in raw_asks[:self.max_depth]]
-            asks.sort(key=lambda x: x.price)
+            # Convert, filter out non-positive levels, sort all asks ascending, then slice
+            valid_asks: List[OrderLevel] = []
+            for item in raw_asks:
+                if len(item) < 2:
+                    continue
+                p, s = float(item[0]), float(item[1])
+                if p > 0 and s > 0:
+                    valid_asks.append(OrderLevel(price=p, size=s))
+            valid_asks.sort(key=lambda x: x.price)
+            asks = valid_asks[:self.max_depth]
             running_total = 0.0
             for a in asks:
                 running_total += a.size

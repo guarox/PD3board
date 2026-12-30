@@ -3,7 +3,7 @@ import json
 import logging
 import random
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 import websockets
 
 logger = logging.getLogger(__name__)
@@ -23,6 +23,9 @@ class BinanceFeed:
         self.running = False
         self.task: Optional[asyncio.Task] = None
         self.last_price = 64250.00 if "BTC" in self.raw_symbol else 3450.00
+        self.is_synthetic_fallback: bool = False
+        self.last_tick_data: Optional[Dict[str, Any]] = None
+        self.last_depth_data: Optional[Dict[str, Any]] = None
 
     async def start(self):
         self.running = True
@@ -46,6 +49,7 @@ class BinanceFeed:
                 logger.info(f"Connecting to Binance WebSocket: {stream_url}")
                 async with websockets.connect(stream_url, ping_interval=20, ping_timeout=10) as ws:
                     backoff = 2
+                    self.is_synthetic_fallback = False
                     while self.running:
                         msg = await ws.recv()
                         data = json.loads(msg)
@@ -75,19 +79,37 @@ class BinanceFeed:
 
     async def _fallback_drift(self, duration: int):
         """Simulates micro-ticks if network is unreachable or rate-limited."""
+        self.is_synthetic_fallback = True
         end_time = time.time() + duration
         while time.time() < end_time and self.running:
             change = (random.random() - 0.49) * (self.last_price * 0.0003)
             self.last_price = round(self.last_price + change, 2)
             size = round(random.uniform(0.01, 1.5), 4)
             side = "buy" if change >= 0 else "sell"
+            now_ts = time.time()
 
+            self.last_tick_data = {
+                "symbol": self.raw_symbol,
+                "price": self.last_price,
+                "size": size,
+                "side": side,
+                "timestamp": now_ts,
+                "synthetic": True,
+            }
             if self.on_tick:
                 await self.on_tick(self.raw_symbol, self.last_price, size, side)
 
+            bids = [[round(self.last_price - (i * 0.5) - 0.25, 2), round(random.uniform(0.1, 4.0), 3)] for i in range(1, 21)]
+            asks = [[round(self.last_price + (i * 0.5) + 0.25, 2), round(random.uniform(0.1, 4.0), 3)] for i in range(1, 21)]
+            update_id = int(now_ts * 1000)
+            self.last_depth_data = {
+                "symbol": self.raw_symbol,
+                "bids": bids,
+                "asks": asks,
+                "update_id": update_id,
+                "synthetic": True,
+            }
             if self.on_depth:
-                bids = [[round(self.last_price - (i * 0.5) - 0.25, 2), round(random.uniform(0.1, 4.0), 3)] for i in range(1, 21)]
-                asks = [[round(self.last_price + (i * 0.5) + 0.25, 2), round(random.uniform(0.1, 4.0), 3)] for i in range(1, 21)]
-                await self.on_depth(self.raw_symbol, bids, asks, int(time.time() * 1000))
+                await self.on_depth(self.raw_symbol, bids, asks, update_id)
 
             await asyncio.sleep(0.5)
