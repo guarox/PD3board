@@ -305,15 +305,21 @@ async def test_insider_holdings_issue_1_form4_classification_and_sentiment(monke
     assert InsiderHoldingsFeed._classify_form4_transaction("", "S") == ("Sale (S)", True)
     assert InsiderHoldingsFeed._classify_form4_transaction("", "A") == ("Award/Grant (A)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("", "M") == ("Option Exercise (M)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "X") == ("Derivative Exercise (X)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "O") == ("Derivative Exercise (O)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("", "C") == ("Conversion (C)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("", "F") == ("Tax Withholding (F)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("", "G") == ("Gift (G)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("", "D") == ("Issuer Disposition (D)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("", "") == ("Unknown", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("Unrecognized filing text", "Z") == ("Unknown", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Sale of shares in private deal", "J") == ("Unknown", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Purchase inside 401k plan", "I") == ("Unknown", False)
 
     # Verify non-open-market text overrides generic sale/purchase keywords
     assert InsiderHoldingsFeed._classify_form4_transaction("Sale to cover tax withholding obligation") == ("Tax Withholding (F)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("Stock option exercise at $50.00") == ("Option Exercise (M)", False)
+    assert InsiderHoldingsFeed._classify_form4_transaction("Conversion of derivative security") == ("Conversion (C)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("Restricted stock award grant") == ("Award/Grant (A)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("Charitable gift of common stock") == ("Gift (G)", False)
     assert InsiderHoldingsFeed._classify_form4_transaction("Disposition to issuer") == ("Issuer Disposition (D)", False)
@@ -351,6 +357,30 @@ async def test_insider_holdings_issue_1_form4_classification_and_sentiment(monke
                     "shares": {"raw": 8000},
                     "value": {"raw": 0.0},
                 },
+                {
+                    # startDate and value intentionally omitted
+                    "filerName": "Alex Roe",
+                    "filerRelation": "Director",
+                    "transactionText": "Conversion of derivative security",
+                    "transactionCode": "C",
+                    "shares": {"raw": 5000},
+                },
+                {
+                    "startDate": None,
+                    "filerName": "Pat Lee",
+                    "filerRelation": "Director",
+                    "transactionCode": "X",
+                    "shares": {"raw": 2000},
+                    "value": None,
+                },
+                {
+                    "startDate": {"raw": 1738540800},
+                    "filerName": "Sam Kim",
+                    "filerRelation": "Director",
+                    "transactionCode": "O",
+                    "shares": {"raw": 1000},
+                    "value": {"raw": 25000.0},
+                },
             ]
         }
     }
@@ -371,6 +401,20 @@ async def test_insider_holdings_issue_1_form4_classification_and_sentiment(monke
     assert res_neutral["transactions"][1]["shares_owned"] == 140000
     assert res_neutral["transactions"][2]["type"] == "Award/Grant (A)"
     assert res_neutral["transactions"][2]["shares_owned"] is None
+    assert res_neutral["transactions"][2]["value"] == 0.0
+    assert res_neutral["transactions"][2]["price"] == 0.0
+    assert res_neutral["transactions"][3]["type"] == "Conversion (C)"
+    assert res_neutral["transactions"][3]["date"] is None
+    assert res_neutral["transactions"][3]["value"] is None
+    assert res_neutral["transactions"][3]["price"] is None
+    assert res_neutral["transactions"][4]["type"] == "Derivative Exercise (X)"
+    assert res_neutral["transactions"][4]["date"] is None
+    assert res_neutral["transactions"][4]["value"] is None
+    assert res_neutral["transactions"][4]["price"] is None
+    assert res_neutral["transactions"][5]["type"] == "Derivative Exercise (O)"
+    assert res_neutral["transactions"][5]["date"] == "2025-02-03"
+    assert res_neutral["transactions"][5]["value"] == 25000.0
+    assert res_neutral["transactions"][5]["price"] == 25.0
 
     # 3. Verify NET BUYING and NET SELLING count only P and S
     mock_buying_summary = {
@@ -437,7 +481,7 @@ async def test_institutional_holders_issue_1_missing_change_and_labels(monkeypat
                     "value": {"raw": 290000000000},
                     "pctHeld": {"raw": 0.085},
                     "reportDate": {"fmt": "2026-06-30"},
-                    # positionChange omitted -> must be None, never 100000
+                    # positionChange and pctChange omitted -> must both be None, never 100000
                 },
                 {
                     "organization": "BlackRock, Inc.",
@@ -446,6 +490,29 @@ async def test_institutional_holders_issue_1_missing_change_and_labels(monkeypat
                     "pctHeld": {"raw": 0.068},
                     "positionChange": {"raw": -2500000},
                     "reportDate": {"fmt": "2026-06-30"},
+                },
+                {
+                    "organization": "State Street Corporation",
+                    "position": {"raw": 580000000},
+                    "value": {"raw": 130000000000},
+                    "pctHeld": {"raw": 0.038},
+                    "pctChange": {"raw": 0.0365, "fmt": "3.65%"},
+                    # reportDate omitted -> must be None, never 2026-06-30
+                },
+                {
+                    "organization": "Closed Position Fund",
+                    "position": {"raw": 0},
+                    "value": {"raw": 0},
+                    "pctHeld": {"raw": 0.0},
+                    "pctChange": {"raw": -1.0},
+                    "reportDate": None,
+                },
+                {
+                    "organization": "Epoch Date Fund",
+                    "position": {"raw": 100000000},
+                    "value": {"raw": 20000000000},
+                    "pctHeld": {"raw": 0.006},
+                    "reportDate": {"raw": 1735603200},
                 },
             ]
         }
@@ -459,7 +526,16 @@ async def test_institutional_holders_issue_1_missing_change_and_labels(monkeypat
     assert hds_live["source"] == "Yahoo Finance (SEC Form 13F)"
     assert hds_live["is_fallback"] is False
     assert hds_live["holders"][0]["change_shares"] is None
+    assert hds_live["holders"][0]["change_pct"] is None
     assert hds_live["holders"][1]["change_shares"] == -2500000
+    assert hds_live["holders"][1]["change_pct"] is None
+    assert hds_live["holders"][2]["change_shares"] is None
+    assert hds_live["holders"][2]["change_pct"] == 3.65
+    assert hds_live["holders"][2]["date"] is None
+    assert hds_live["holders"][3]["change_shares"] is None
+    assert hds_live["holders"][3]["change_pct"] == -100.0
+    assert hds_live["holders"][3]["date"] is None
+    assert hds_live["holders"][4]["date"] == "2024-12-31"
 
     async def fake_hds_empty(symbol, modules):
         return {}

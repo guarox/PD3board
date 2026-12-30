@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import logging
 import time
 from typing import Dict, Any, List, Optional, Tuple
@@ -22,39 +23,87 @@ class InsiderHoldingsFeed:
         return False
 
     @staticmethod
+    def _extract_date(field: Any) -> Optional[str]:
+        if isinstance(field, dict):
+            fmt = field.get("fmt")
+            if isinstance(fmt, str) and fmt.strip():
+                return fmt.strip()
+            raw = field.get("raw")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                try:
+                    return datetime.fromtimestamp(raw, tz=timezone.utc).strftime("%Y-%m-%d")
+                except (OverflowError, OSError, ValueError):
+                    return None
+            return None
+        if isinstance(field, str) and field.strip():
+            return field.strip()
+        if isinstance(field, (int, float)) and not isinstance(field, bool):
+            try:
+                return datetime.fromtimestamp(field, tz=timezone.utc).strftime("%Y-%m-%d")
+            except (OverflowError, OSError, ValueError):
+                return None
+        return None
+
+    @staticmethod
+    def _extract_number(field: Any) -> Optional[float]:
+        raw = field.get("raw") if isinstance(field, dict) else field
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
     def _classify_form4_transaction(tx_text: str, tx_code: Optional[str] = None) -> Tuple[str, bool]:
         """
         Classify SEC Form 4 transaction text and/or code into canonical (type_label, is_open_market).
-        Non-open-market phrases (tax withholding, option exercise, award/grant, gift, issuer disposition)
-        are checked BEFORE generic sale/purchase keywords.
+        Non-open-market phrases (tax withholding, option/derivative exercise, conversion, award/grant,
+        gift, issuer disposition) are checked BEFORE generic sale/purchase keywords.
         """
         code = (tx_code or "").strip().upper()
-        if code == "P":
-            return ("Purchase (P)", True)
-        if code == "S":
-            return ("Sale (S)", True)
-        if code == "A":
-            return ("Award/Grant (A)", False)
-        if code in ("M", "C"):
-            return ("Option Exercise (M)", False)
-        if code == "F":
-            return ("Tax Withholding (F)", False)
-        if code == "G":
-            return ("Gift (G)", False)
-        if code == "D":
-            return ("Issuer Disposition (D)", False)
+        if code:
+            if code == "P":
+                return ("Purchase (P)", True)
+            if code == "S":
+                return ("Sale (S)", True)
+            if code == "A":
+                return ("Award/Grant (A)", False)
+            if code == "M":
+                return ("Option Exercise (M)", False)
+            if code == "X":
+                return ("Derivative Exercise (X)", False)
+            if code == "O":
+                return ("Derivative Exercise (O)", False)
+            if code == "C":
+                return ("Conversion (C)", False)
+            if code == "F":
+                return ("Tax Withholding (F)", False)
+            if code == "G":
+                return ("Gift (G)", False)
+            if code == "D":
+                return ("Issuer Disposition (D)", False)
+            return ("Unknown", False)
 
         desc = (tx_text or "").strip().lower()
         if not desc:
             return ("Unknown", False)
 
-        # Check explicit code suffixes in formatted labels e.g. "(P)", "(S)", "(M)", "(A)", "(F)", "(G)", "(D)"
+        # Check explicit code suffixes in formatted labels e.g. "(P)", "(S)", "(M)", "(X)", "(O)", "(C)", "(A)", "(F)", "(G)", "(D)"
         if "(f)" in desc or "tax" in desc or "withhold" in desc or "payment of exercise" in desc:
             return ("Tax Withholding (F)", False)
         if "(d)" in desc or "disposition to issuer" in desc or "issuer disposition" in desc:
             return ("Issuer Disposition (D)", False)
-        if "(m)" in desc or "(c)" in desc or "exercise" in desc or "option" in desc or "conversion" in desc:
+        if "(x)" in desc:
+            return ("Derivative Exercise (X)", False)
+        if "(o)" in desc:
+            return ("Derivative Exercise (O)", False)
+        if "(c)" in desc:
+            return ("Conversion (C)", False)
+        if "(m)" in desc or "exercise" in desc or "option" in desc:
             return ("Option Exercise (M)", False)
+        if "conversion" in desc:
+            return ("Conversion (C)", False)
         if "(a)" in desc or "award" in desc or "grant" in desc:
             return ("Award/Grant (A)", False)
         if "(g)" in desc or "gift" in desc:
@@ -158,21 +207,24 @@ class InsiderHoldingsFeed:
             if raw_txs:
                 tx_list = []
                 for tx in raw_txs[:10]:
-                    date_str = tx.get("startDate", {}).get("fmt", "2026-09-01")
+                    date_str = InsiderHoldingsFeed._extract_date(tx.get("startDate"))
                     name = tx.get("filerName", "Corporate Insider")
                     title = tx.get("filerRelation", "Officer / Director")
-                    shares_raw = tx.get("shares", {}).get("raw") if isinstance(tx.get("shares"), dict) else tx.get("shares")
+                    shares_raw = InsiderHoldingsFeed._extract_number(tx.get("shares"))
                     shares = int(shares_raw) if shares_raw is not None else 0
-                    val_raw = tx.get("value", {}).get("raw") if isinstance(tx.get("value"), dict) else tx.get("value")
-                    val = float(val_raw) if val_raw is not None else 0.0
-                    price = val / shares if shares > 0 else 0.0
+                    val_raw = InsiderHoldingsFeed._extract_number(tx.get("value"))
+                    if val_raw is not None:
+                        val = round(val_raw, 2)
+                        price = round(val / shares, 2) if shares > 0 else None
+                    else:
+                        val = None
+                        price = None
 
                     tx_text = tx.get("transactionText") or ""
                     tx_code = tx.get("transactionCode")
                     tx_type, is_open_market = InsiderHoldingsFeed._classify_form4_transaction(tx_text, tx_code)
 
-                    shares_owned_dict = tx.get("sharesOwned")
-                    shares_owned_raw = shares_owned_dict.get("raw") if isinstance(shares_owned_dict, dict) else shares_owned_dict
+                    shares_owned_raw = InsiderHoldingsFeed._extract_number(tx.get("sharesOwned"))
                     shares_owned = int(shares_owned_raw) if shares_owned_raw is not None else None
 
                     tx_list.append({
@@ -182,8 +234,8 @@ class InsiderHoldingsFeed:
                         "type": tx_type,
                         "is_open_market": is_open_market,
                         "shares": shares,
-                        "price": round(price, 2),
-                        "value": round(val, 2),
+                        "price": price,
+                        "value": val,
                         "shares_owned": shares_owned
                     })
 
@@ -267,17 +319,18 @@ class InsiderHoldingsFeed:
             if raw_holders:
                 holders = []
                 for idx, h in enumerate(raw_holders[:10]):
-                    pos_raw = h.get("position", {}).get("raw") if isinstance(h.get("position"), dict) else h.get("position")
+                    pos_raw = InsiderHoldingsFeed._extract_number(h.get("position"))
                     pos = int(pos_raw) if pos_raw is not None else 0
-                    val_raw = h.get("value", {}).get("raw") if isinstance(h.get("value"), dict) else h.get("value")
-                    val_b = round(float(val_raw or 0) / 1e9, 2)
-                    pct_raw = h.get("pctHeld", {}).get("raw") if isinstance(h.get("pctHeld"), dict) else h.get("pctHeld")
-                    pct = round(float(pct_raw or 0) * 100, 2)
-                    date_str = h.get("reportDate", {}).get("fmt", "2026-06-30")
+                    val_raw = InsiderHoldingsFeed._extract_number(h.get("value"))
+                    val_b = round((val_raw or 0.0) / 1e9, 2)
+                    pct_raw = InsiderHoldingsFeed._extract_number(h.get("pctHeld"))
+                    pct = round((pct_raw or 0.0) * 100, 2)
+                    date_str = InsiderHoldingsFeed._extract_date(h.get("reportDate"))
 
-                    pos_chg_dict = h.get("positionChange")
-                    pos_chg_raw = pos_chg_dict.get("raw") if isinstance(pos_chg_dict, dict) else pos_chg_dict
+                    pos_chg_raw = InsiderHoldingsFeed._extract_number(h.get("positionChange"))
                     change_shares = int(pos_chg_raw) if pos_chg_raw is not None else None
+                    pct_chg_raw = InsiderHoldingsFeed._extract_number(h.get("pctChange"))
+                    change_pct = round(pct_chg_raw * 100, 2) if pct_chg_raw is not None else None
 
                     holders.append({
                         "rank": idx + 1,
@@ -286,6 +339,7 @@ class InsiderHoldingsFeed:
                         "value_b": val_b,
                         "pct_float": pct,
                         "change_shares": change_shares,
+                        "change_pct": change_pct,
                         "date": date_str
                     })
                 total_pct = round(sum(h["pct_float"] for h in holders), 2)

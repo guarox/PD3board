@@ -2365,7 +2365,7 @@ class TerminalController {
         const sharesOwnedDisplay = t.shares_owned != null ? Number(t.shares_owned).toLocaleString() : 'Unknown';
         rowsHtml += `
           <tr>
-            <td>${this.escapeHtml(t.date || '--')}</td>
+            <td>${this.escapeHtml(t.date || 'Unknown')}</td>
             <td><strong style="color: #fff;">${this.escapeHtml(t.name || 'Insider')}</strong></td>
             <td class="neu">${this.escapeHtml(t.title || '--')}</td>
             <td style="color: ${typeColor}; font-weight: bold;">${this.escapeHtml(tType)}</td>
@@ -2376,6 +2376,8 @@ class TerminalController {
           </tr>
         `;
       });
+
+      const insdFooterSource = insd.period || (insd.is_fallback ? 'Sample Fallback Data (Form 4)' : 'Yahoo Finance (SEC Form 4)');
 
       body.innerHTML = `
         <div style="display: flex; gap: 20px; margin-bottom: 15px; background: #141414; padding: 10px; border: 1px solid #282828;">
@@ -2412,7 +2414,7 @@ class TerminalController {
         </div>
 
         <div style="text-align: right; font-size: 10px; color: var(--text-muted); margin-top: 12px;">
-          DATA SOURCE: US SEC EDGAR ELECTRONIC FORM 4 SYSTEM // PRESS &lt;ESC&gt; OR CLICK &lt;CNCL&gt; TO CLOSE
+          DATA SOURCE: ${this.escapeHtml(insdFooterSource)} // PRESS &lt;ESC&gt; OR CLICK &lt;CNCL&gt; TO CLOSE
         </div>
       `;
       this.setupModalExport(body.querySelector('table'), `${insd.symbol || this.currentTicker}_INSD_INSIDER_TRANSACTIONS.csv`);
@@ -2441,12 +2443,22 @@ class TerminalController {
       (hds.holders || []).forEach(h => {
         const rankDisplay = h.rank != null ? this.escapeHtml(h.rank) : '--';
         const sharesDisplay = h.shares != null ? Number(h.shares).toLocaleString() : 'N/A';
-        const hasChange = h.change_shares != null;
-        const chgNum = hasChange ? Number(h.change_shares) : 0;
-        const isPos = chgNum >= 0;
-        const chgColor = !hasChange ? 'var(--text-muted)' : (isPos ? '#00ff66' : '#ff3344');
-        const sign = isPos ? '+' : '';
-        const chgDisplay = hasChange ? `${sign}${chgNum.toLocaleString()}` : 'Not Reported';
+        const hasSharesChange = h.change_shares != null;
+        const hasPctChange = h.change_pct != null;
+        let chgColor = 'var(--text-muted)';
+        let chgDisplay = 'Not Reported';
+        if (hasSharesChange) {
+          const chgNum = Number(h.change_shares);
+          chgColor = chgNum > 0 ? '#00ff66' : (chgNum < 0 ? '#ff3344' : 'var(--text-muted)');
+          const sign = chgNum > 0 ? '+' : '';
+          chgDisplay = hasPctChange
+            ? `${sign}${chgNum.toLocaleString()} (${this.fmtPct(h.change_pct, 2, true)})`
+            : `${sign}${chgNum.toLocaleString()}`;
+        } else if (hasPctChange) {
+          const pctNum = Number(h.change_pct);
+          chgColor = pctNum > 0 ? '#00ff66' : (pctNum < 0 ? '#ff3344' : 'var(--text-muted)');
+          chgDisplay = this.fmtPct(pctNum, 2, true);
+        }
         rowsHtml += `
           <tr>
             <td class="text-center" style="color: var(--amber-bright); font-weight: bold;">${rankDisplay}</td>
@@ -2455,10 +2467,12 @@ class TerminalController {
             <td class="text-right" style="color: var(--amber-bright); font-weight: bold;">$${this.fmtNum(h.value_b, 2)}B</td>
             <td class="text-right" style="color: #00f0ff; font-weight: bold;">${this.fmtPct(h.pct_float, 2, false)}</td>
             <td class="text-right" style="color: ${chgColor};">${chgDisplay}</td>
-            <td class="text-right neu">${this.escapeHtml(h.date || '--')}</td>
+            <td class="text-right neu">${this.escapeHtml(h.date || 'Unknown')}</td>
           </tr>
         `;
       });
+
+      const hdsFooterSource = hds.source || (hds.is_fallback ? 'Sample Fallback Data (Form 13F)' : 'Yahoo Finance (SEC Form 13F)');
 
       body.innerHTML = `
         <div style="display: flex; gap: 20px; margin-bottom: 15px; background: #141414; padding: 10px; border: 1px solid #282828;">
@@ -2494,7 +2508,7 @@ class TerminalController {
         </div>
 
         <div style="text-align: right; font-size: 10px; color: var(--text-muted); margin-top: 12px;">
-          DATA SOURCE: US SEC EDGAR FORM 13F-HR // PRESS &lt;ESC&gt; OR CLICK &lt;CNCL&gt; TO CLOSE
+          DATA SOURCE: ${this.escapeHtml(hdsFooterSource)} // PRESS &lt;ESC&gt; OR CLICK &lt;CNCL&gt; TO CLOSE
         </div>
       `;
       this.setupModalExport(body.querySelector('table'), `${hds.symbol || this.currentTicker}_HDS_INSTITUTIONAL_HOLDERS.csv`);

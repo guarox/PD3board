@@ -243,14 +243,14 @@ class MapsContract(BaseModel):
 class InsiderTransactionItem(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    date: str = "N/A"
+    date: Optional[str] = None
     insider: str = "Insider"
     title: str = "Officer/Director"
     type: str = "Unknown"
     is_open_market: bool = False
     shares: int = 0
-    price: float = 0.0
-    value: int = 0
+    price: Optional[float] = None
+    value: Optional[float] = None
     shares_owned: Optional[int] = None
 
 
@@ -272,7 +272,8 @@ class InstitutionalHolderItem(BaseModel):
     pct_out: float = 0.0
     value: int = 0
     change_shares: Optional[int] = None
-    filing_date: str = "N/A"
+    change_pct: Optional[float] = None
+    filing_date: Optional[str] = None
 
 
 class HdsContract(BaseModel):
@@ -483,6 +484,8 @@ def normalize_contract_payload(fn: str, raw_data: Any, symbol: str = "") -> Dict
                     h_copy = dict(h)
                     if "change_shares" not in h_copy:
                         h_copy["change_shares"] = None
+                    if "change_pct" not in h_copy:
+                        h_copy["change_pct"] = None
                     copied_hlds.append(h_copy)
                 else:
                     copied_hlds.append(h)

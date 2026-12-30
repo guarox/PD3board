@@ -433,7 +433,7 @@ if (langXssHtml.includes('javascript:') || langXssHtml.includes('data:text/html'
   throw new Error('LANG modal rendered unsafe href: ' + langXssHtml);
 }}
 
-// 7. Verify showInsdModal renders shares_owned: null as Unknown (not 0) and Option Exercise (M) / Tax Withholding (F) / NEUTRAL
+// 7. Verify showInsdModal renders null shares_owned/date as Unknown, null price/value as N/A, Conversion (C), and dynamic source footers
 ctx.showInsdModal({{
   symbol: 'AAPL',
   period: 'Yahoo Finance (SEC Form 4)',
@@ -441,29 +441,53 @@ ctx.showInsdModal({{
   net_shares_flow: 0,
   transactions: [
     {{ date: '2026-09-10', name: 'Jane Doe', title: 'CEO', type: 'Option Exercise (M)', is_open_market: false, shares: 25000, price: 50.0, value: 1250000, shares_owned: null }},
-    {{ date: '2026-09-10', name: 'Jane Doe', title: 'CEO', type: 'Tax Withholding (F)', is_open_market: false, shares: 10000, price: 150.0, value: 1500000, shares_owned: 140000 }}
+    {{ date: '2026-09-10', name: 'Jane Doe', title: 'CEO', type: 'Tax Withholding (F)', is_open_market: false, shares: 10000, price: 150.0, value: 1500000, shares_owned: 140000 }},
+    {{ date: null, name: 'Alex Roe', title: 'Director', type: 'Conversion (C)', is_open_market: false, shares: 5000, price: null, value: null, shares_owned: null }}
   ]
 }});
 const insdHtml = getEl('modalBody').innerHTML;
 if (!insdHtml.includes('Unknown')) throw new Error('INSD modal did not render Unknown for null shares_owned');
 if (insdHtml.includes('<td class="text-right neu">0</td>')) throw new Error('INSD modal rendered 0 for null shares_owned');
-if (!insdHtml.includes('Option Exercise (M)') || !insdHtml.includes('Tax Withholding (F)') || !insdHtml.includes('NEUTRAL')) {{
-  throw new Error('INSD modal missing Option Exercise (M), Tax Withholding (F), or NEUTRAL');
+if (!insdHtml.includes('<td>Unknown</td>')) throw new Error('INSD modal did not render Unknown for null date');
+if (insdHtml.includes('$0.00')) throw new Error('INSD modal rendered $0.00 for null price');
+if (!insdHtml.includes('N/A')) throw new Error('INSD modal did not render N/A for null price/value');
+if (!insdHtml.includes('Option Exercise (M)') || !insdHtml.includes('Tax Withholding (F)') || !insdHtml.includes('Conversion (C)') || !insdHtml.includes('NEUTRAL')) {{
+  throw new Error('INSD modal missing Option Exercise (M), Tax Withholding (F), Conversion (C), or NEUTRAL');
+}}
+if (!insdHtml.includes('DATA SOURCE: Yahoo Finance (SEC Form 4)')) throw new Error('INSD modal footer missing live source');
+if (insdHtml.includes('US SEC EDGAR ELECTRONIC FORM 4 SYSTEM')) throw new Error('INSD modal rendered hardcoded EDGAR footer');
+
+ctx.showInsdModal({{
+  symbol: 'AAPL',
+  period: 'Sample Fallback Data (Form 4)',
+  is_fallback: true,
+  sentiment: 'NEUTRAL',
+  net_shares_flow: 0,
+  transactions: []
+}});
+const insdFallbackHtml = getEl('modalBody').innerHTML;
+if (!insdFallbackHtml.includes('DATA SOURCE: Sample Fallback Data (Form 4)')) {{
+  throw new Error('INSD modal footer did not reflect fallback source');
 }}
 
-// 8. Verify showHdsModal renders change_shares: null as Not Reported (not +0)
+// 8. Verify showHdsModal renders change_pct, Not Reported for all-null change, Unknown for null date, and dynamic footer
 ctx.showHdsModal({{
   symbol: 'AAPL',
   source: 'Yahoo Finance (SEC Form 13F)',
-  top_holders_count: 1,
-  top_holders_ownership_pct: 8.5,
+  top_holders_count: 2,
+  top_holders_ownership_pct: 12.3,
   holders: [
-    {{ rank: 1, name: 'The Vanguard Group, Inc.', shares: 1300000000, value_b: 290.0, pct_float: 8.5, change_shares: null, date: '2026-06-30' }}
+    {{ rank: 1, name: 'The Vanguard Group, Inc.', shares: 1300000000, value_b: 290.0, pct_float: 8.5, change_shares: null, change_pct: 3.65, date: null }},
+    {{ rank: 2, name: 'BlackRock, Inc.', shares: 1050000000, value_b: 235.0, pct_float: 3.8, change_shares: null, change_pct: null, date: '2026-06-30' }}
   ]
 }});
 const hdsHtml = getEl('modalBody').innerHTML;
-if (!hdsHtml.includes('Not Reported')) throw new Error('HDS modal did not render Not Reported for null change_shares');
+if (!hdsHtml.includes('+3.65%')) throw new Error('HDS modal did not render +3.65% for change_pct');
+if (!hdsHtml.includes('Not Reported')) throw new Error('HDS modal did not render Not Reported for null change_shares/change_pct');
 if (hdsHtml.includes('+0')) throw new Error('HDS modal rendered +0 for null change_shares');
+if (!hdsHtml.includes('<td class="text-right neu">Unknown</td>')) throw new Error('HDS modal did not render Unknown for null date');
+if (!hdsHtml.includes('DATA SOURCE: Yahoo Finance (SEC Form 13F)')) throw new Error('HDS modal footer missing live source');
+if (hdsHtml.includes('US SEC EDGAR FORM 13F-HR')) throw new Error('HDS modal rendered hardcoded EDGAR 13F footer');
 
 // 9. Verify PriceChart.updateHud renders -- instead of NaN when OHLC values are null/undefined
 const chartDummy = Object.create((window.PriceChart || PriceChart).prototype);
